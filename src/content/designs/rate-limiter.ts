@@ -16,9 +16,9 @@ export const rateLimiter: Design = {
       'Change rules without deploying the gateways, with a rollout that can be rolled back.',
     ],
     nonFunctional: [
-      'Low overhead: a few milliseconds at most added to each request.',
-      'Highly available: the limiter failing must not take the API down.',
-      'Accurate across many gateway instances, not just per instance.',
+      'Low overhead: 99% of checks under 2 ms, and a check never adds more than its 5 ms timeout to a request.',
+      'Highly available: the limiter failing must not take the API down, and 99.9% of checks are answered by the shared store.',
+      'Accurate across many gateway instances, not just per instance: no client more than 1% above its rule, outside failovers and fail-open periods.',
       'Scale to a peak of 150K requests per second and about a million clients, and grow by adding nodes.',
       'Hard to cheat: the identity used for a bucket comes from authentication or a trusted proxy, never from a header the client controls, and rules change only through a reviewed, audited rollout.',
     ],
@@ -46,7 +46,8 @@ export const rateLimiter: Design = {
     {
       method: 'internal',
       path: 'check(clientId, ruleIds[]) → { allowed, remaining, resetAt }',
-      description: 'Called by the gateway on every request before it is forwarded.',
+      description:
+        'Called by the gateway on every request before it is forwarded. With several rules the reply describes the tightest one. On an allowed check that is the rule with the fewest tokens left, and resetAt is when its bucket is full again. On a denied check it is the rule that denied, the one whose next token arrives last if several did, and resetAt is when that token arrives, which becomes Retry-After.',
     },
     {
       method: 'headers',
@@ -170,7 +171,7 @@ export const rateLimiter: Design = {
       {
         title: 'Load the rules',
         narration:
-          'Rules are kept in memory on each gateway and refreshed from a config store every 15 to 45 seconds.',
+          'Rules are kept in memory on each gateway and refreshed from a config store on a fixed poll, every 45 seconds by default and every 15 at the fastest.',
         tradeoff:
           'Reading rules from memory adds no latency, but a change takes under a minute to reach a gateway. Reading them on every request would always be fresh and would put another dependency in the hot path.',
         nodes: ['rules', 'limiter'],
@@ -455,7 +456,7 @@ export const rateLimiter: Design = {
           from: 'cfg',
           to: 'gw',
           label: 'deploy in steps: 10% of gateways, 20%, 40%, 80%, all',
-          note: 'An exponential AppConfig strategy with about 5 minutes per step, longer than the 2 minute window of the Bad rule alarm. Each gateway’s agent polls every 15 to 45 seconds and swaps its in-memory snapshot, so a gateway picks up its step in under a minute. Old and new versions run side by side and write the same buckets, because each gateway passes its own rate and capacity to the script. A step therefore dilutes a wrong rule and limits how long it runs; it does not confine it to those gateways.',
+          note: 'An exponential AppConfig strategy with about 5 minutes per step, longer than the 2 minute window of the Bad rule alarm. Each gateway’s agent polls on a fixed interval, 45 seconds by default and no less than 15, and swaps its in-memory snapshot, so a gateway picks up its step in under a minute. Old and new versions run side by side and write the same buckets, because each gateway passes its own rate and capacity to the script. A step therefore dilutes a wrong rule and limits how long it runs; it does not confine it to those gateways.',
           style: 'async',
         },
         {
@@ -500,7 +501,7 @@ export const rateLimiter: Design = {
           from: 'reb',
           to: 'reb',
           label: 'admitted and denied per region, clients near their limit',
-          note: 'Only the few thousand clients close to their global limit need a share other than the default split.',
+          note: 'Only the few thousand clients close to their global limit need a share other than the default split. The input is not request logs: once a minute each gateway adds its admitted and denied counts, for the clients above 80% of their regional share, to an item per client, region and minute in the same global table, with a TTL that deletes old minutes. A region writes only its own items, so nothing conflicts, and a count that is slightly off only moves a share slightly.',
         },
         {
           from: 'reb',
@@ -658,7 +659,7 @@ export const rateLimiter: Design = {
       {
         property: 'Limit enforcement',
         promise:
-          'Within one region, and while its checks are answered by the store (no failover, no fail-open), a client is admitted at most capacity + rate × t requests in any interval of length t, counted across every gateway. The mechanism is one refill-and-take script per check, run by a single-threaded primary.',
+          'Within one region, and while its checks are answered by the store (no failover, no fail-open), a client is admitted at most capacity + rate × t requests in any interval of length t, counted across every gateway. While a rule rollout is in progress the bound is that of the looser version. The mechanism is one refill-and-take script per check, run by a single-threaded primary.',
       },
       {
         property: 'Atomicity across rules',
@@ -686,6 +687,7 @@ export const rateLimiter: Design = {
       'Every bucket of a client maps to the same hash slot, and the script reads the time from the Redis node, never from the gateway.',
       'A token bucket is soft state. A full bucket is a safe value to restart from, so nothing is persisted or replicated synchronously.',
       'Backends keep some headroom and their own load shedding, because the limiter fails open.',
+      'The ALB spreads each client’s requests over the gateways request by request, with no sticky sessions. With stickiness one gateway would see all of a client’s traffic, and the fallback and the pre-limit would reject it at a fraction of its limit.',
       'Gateways hold a rule snapshot that is under 90 s old; the Stale rules alarm fires beyond that.',
     ],
     doesNotGuarantee: [
@@ -749,7 +751,7 @@ export const rateLimiter: Design = {
       scenario:
         'With the API in several regions, one region fails and its traffic moves to another.',
       impact:
-        'Clients arrive in a region where their share of the limit is small, so they are capped below their global limit and see 429s they do not deserve.',
+        'Clients arrive in a region where their share of the limit is small, so they are capped below their global limit and see 429s they do not deserve, for a minute or two: until the rebalancer has read the new counts and the gateways have refreshed their shares.',
       detection:
         'The 429 rate per region and client next to the regional health signal, and the gap between a client’s global limit and its admitted rate.',
       recovery:
@@ -761,7 +763,7 @@ export const rateLimiter: Design = {
       '1M active clients and a peak of 150K requests per second, as in the walkthrough; the daily average is about a third of the peak.',
       'Two rules apply to a typical request (a plan limit and an endpoint limit), checked in one script call.',
       'A bucket costs about 200 bytes in Redis: the key, two numbers, a TTL and per-key overhead.',
-      'One primary is budgeted at 50K script calls per second, about half of what a single thread can do, to leave room for failover and spikes.',
+      'One primary is budgeted at 50K script calls per second, taken as about half of what one engine thread does with this script, to leave room for failover and spikes. That figure has to be load tested: with TLS on a node with 2 vCPUs it can be lower, and then the answer is a fourth shard.',
       'A gateway instance handles about 5K requests per second.',
     ],
     estimates: [
@@ -826,7 +828,7 @@ export const rateLimiter: Design = {
       {
         part: 'Bucket store',
         service:
-          'Amazon ElastiCache for Valkey (Redis-compatible), cluster mode, 3 shards of cache.r7g.large with one replica each in another zone',
+          'Amazon ElastiCache for Valkey (Redis-compatible), cluster mode, 3 shards of cache.m7g.large with one replica each in another zone',
         why: 'Atomic scripts, a single-threaded primary per shard, keys spread over 16,384 hash slots, and automatic failover to the replica. Memory is tiny; the shards exist for CPU.',
         watch:
           'CPUUtilization per shard primary (the host metric, which AWS advises for nodes with 2 vCPUs), CurrConnections, ReplicationLag, and the failover event.',
@@ -842,7 +844,7 @@ export const rateLimiter: Design = {
       {
         part: 'API keys',
         service: 'Amazon DynamoDB table of keys, cached in each gateway',
-        why: 'Maps a key to a client and plan without a lookup per request; revocation reaches gateways when the cache expires. If the table is unreachable, gateways keep using cached entries past their expiry, so revocations wait, and a key that is not cached gets a 503 until the table answers. A gateway task started during the outage has an empty cache, so it answers 503 for every key until then.',
+        why: 'Maps a key to a client and plan without a lookup per request; revocation reaches a gateway when its cache entry expires, 60 s at most. If the table is unreachable, gateways keep using cached entries past their expiry, so revocations wait for as long as the outage lasts, and a key that is not cached gets a 503 until the table answers. A gateway task started during the outage has an empty cache, so it answers 503 for every key until then.',
         watch:
           'ThrottledRequests, the gateway cache hit rate, and failed key lookups counted by the gateways (the Key lookups failing alarm), because the table’s own metrics cannot show that gateways cannot reach it.',
       },
@@ -871,9 +873,10 @@ export const rateLimiter: Design = {
       'ElastiCache cluster mode spreads keys over 16,384 hash slots; a hash tag such as {c42} pins all of a client’s buckets to one slot, which multi-key scripts require.',
       'A script blocks its shard while it runs, so it stays a few lines with no loops over many keys.',
       'Replication to the replica is asynchronous in this setup, which is why a failover can lose the last decrements. ElastiCache has an opt-in durability mode for Valkey 9.0 and later with synchronous writes, which this design does not use.',
+      'Adding a shard is an online resharding: the cluster keeps serving while slots move, at some cost in CPU and latency, so it is run off-peak when it can wait. Buckets move with their slots, the cluster client follows the redirects, and a check that fails or passes 5 ms on the way goes to the fallback like any timeout.',
       'A node accepts up to 65,000 client connections, far above 30 gateways with a small pool each.',
       'API Gateway usage plans are best effort, and the account-level throttle is 10,000 requests a second per region by default, 2,500 in some newer Regions.',
-      'WAF rate-based rules count over a window of minutes and take time to start blocking, so they cannot enforce a limit per second.',
+      'WAF rate-based rules count over a window of 1, 2, 5 or 10 minutes, start blocking after a delay that is usually under 30 seconds, and are documented as not meant for precise limiting, so they cannot enforce a limit per second.',
       'EventBridge Scheduler runs at most once a minute, the pace of the share rebalancer.',
       'The AppConfig agent polls every 45 seconds by default and AppConfig allows no less than 15 seconds between polls, so a rule change reaches a gateway in under a minute, never at once.',
       'An exponential AppConfig strategy with a 10% step deploys to 10%, 20%, 40% and 80% of targets, then all, and AppConfig keeps watching the alarm for a bake time after the last step.',
@@ -929,7 +932,7 @@ export const rateLimiter: Design = {
       metric:
         'Custom: 429 rate for a rule, across the whole fleet, above 3 times its baseline for 2 min',
       meaning:
-        'A wrong rule or a real attack; the AppConfig rollout rolls back on this alarm. It is measured across the fleet, not per gateway, because buckets are shared: a wrong rule on some gateways causes 429s on all of them. It catches a limit that is too tight, not one that is too loose: a limit set too high lowers the 429 rate, so the rollout completes.',
+        'A wrong rule or a real attack; the AppConfig rollout rolls back on this alarm. It is measured across the fleet, not per gateway, because buckets are shared: a wrong rule on some gateways causes 429s on all of them. It catches a limit that is too tight, not one that is too loose: a limit set too high lowers the 429 rate, so the rollout completes. A rule that is new has no baseline, so an engineer watches its first rollout on the dashboard, by the 429 share of that rule.',
     },
     {
       name: 'Stale rules',
@@ -961,7 +964,7 @@ export const rateLimiter: Design = {
     },
   ],
   evolution: {
-    mvp: 'One Redis primary with a replica, the same atomic token bucket script, rules in a config file shipped with the gateway, one region, fail open. At around 15K requests per second a single primary has plenty of room, and there is nothing to shard or rebalance.',
+    mvp: 'One Redis primary with a replica, the same atomic token bucket script, rules in a config file shipped with the gateway, so a rule change is a gateway deploy until the config store arrives at 10x, one region, fail open. At around 15K requests per second a single primary has plenty of room, and there is nothing to shard or rebalance.',
     atScale: [
       'At 10x (the 150K/s of the walkthrough): one thread is no longer enough, so the store becomes a cluster sharded by client with a hash tag per client. Rules move to a config store with versioned snapshots, with the file in the image kept as the start-up fallback, and the per-gateway fallback, the local pre-limit and the denied-until cache for hot clients are added.',
       'At 100x (1.5M checks per second): the round trip per request becomes the main cost. Gateways lease tokens in batches for busy clients and spend them locally, so the store sees one call per lease. Accuracy drops by at most one unused lease per gateway.',
