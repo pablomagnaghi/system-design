@@ -6,7 +6,7 @@ export const proximitySearch: Design = {
   summary:
     'Find the places nearest a point in tens of milliseconds: a full copy of a lean geohash index in the memory of every search node, cells read from small to large until the answer is provably complete, a stream from the place table that every node applies by version, snapshots that let a node start or rebuild without missing a change, and a details cache that a late fill cannot roll back.',
   difficulty: 'Hard',
-  minutes: 14,
+  minutes: 16,
   requirements: {
     functional: [
       'Search places near a point: a latitude, a longitude, a radius from 100 m to 25 km (2 km by default) and an optional category, one of 200. Results come nearest first, with their distance, 20 to a page by default and at most 50.',
@@ -39,12 +39,12 @@ export const proximitySearch: Design = {
     {
       name: 'Place',
       description:
-        'One item in the place table: placeId (a random 64-bit number, created under a condition that it does not exist and never reused), ownerId, name, category, address, lat, lng, details (hours, phone, photo link), status (active or deleted), version (1 on create, plus 1 on every write), updatedAt, and on a deleted place an expiry 30 days later. About 1 KB.',
+        'One item in the place table, under the key place#{placeId}: placeId (a random 64-bit number, created under a condition that it does not exist and never reused), ownerId, name, category, address, lat, lng, details (hours, phone, photo link), status (active or deleted), version (1 on create, plus 1 on every write), updatedAt, and on a deleted place an expiry 30 days later. About 1 KB.',
     },
     {
       name: 'Idempotency record',
       description:
-        'An item keyed by owner and idempotency key that holds the placeId a create made. Written in the same transaction as the place and expired after 24 hours. The relay skips it and its expiry, and the snapshot builder leaves it out.',
+        'An item under the key idem#{ownerId}#{key} that holds the placeId a create made and a hash of its body. Written in the same transaction as the place and expired after 24 hours. The relay skips it and its expiry, and the snapshot builder leaves it out.',
     },
     {
       name: 'Cell code',
@@ -94,25 +94,25 @@ export const proximitySearch: Design = {
       method: 'GET',
       path: '/places/{id}',
       description:
-        'The details of one place, with its version. 410 for a deleted place until it is purged, then 404.',
+        'The details of one place, with its version, from the cache: it can lag an edit, which is why a 412 carries the current place. 410 for a deleted place until it is purged, then 404.',
     },
     {
       method: 'POST',
       path: '/places',
       description:
-        'Owners create a place. Header Idempotency-Key: a retry with the same key within 24 hours returns the same placeId and version 1, and creates nothing. Answers 201 after the table has committed the place and the key in one transaction.',
+        'Owners create a place. Header Idempotency-Key: a retry with the same key and body within 24 hours returns the same placeId and version 1, the version at creation even if the place was edited since, and creates nothing; the same key with a different body is a 422. Answers 201 after the table has committed the place and the key in one transaction.',
     },
     {
       method: 'PATCH',
       path: '/places/{id}',
       description:
-        'Owners update or move a place. Header If-Match: the version they last read. A conditional write sets the fields and adds 1 to the version; a different version is a 412, and the body of a 200 is the new place. A retry after a lost answer gets a 412, and a read shows whether the first attempt applied.',
+        'Owners update or move a place. Header If-Match: the version they last read. A conditional write sets the fields and adds 1 to the version, and the body of a 200 is the new place. A different version is a 412 whose body is the current place and version, returned by the same call to the table (ReturnValuesOnConditionCheckFailure), so the owner retries from the table’s state and not from the cache. A retry after a lost answer gets that 412 too, and its body shows whether the first attempt applied. An owner mismatch is a 403.',
     },
     {
       method: 'DELETE',
       path: '/places/{id}',
       description:
-        'Owners delete a place, with If-Match. The place becomes a tombstone: status deleted, version plus 1, removed by the table 30 days later. Answers 204.',
+        'Owners delete a place, with If-Match and the same 412 with the current place on a different version. The place becomes a tombstone: status deleted, version plus 1, removed by the table 30 days later. Answers 204.',
     },
   ],
   dataFlow: [
@@ -263,7 +263,7 @@ export const proximitySearch: Design = {
         narration:
           'Now the node starts at length 7, cells of about 150 m, and reads the 3 × 3 block. Any place within the covered radius, the smaller of a cell’s height and its width at the poleward edge of the block, is certainly in the block. The search stops when 20 matches lie within the smaller of the covered radius and the requested radius, since they are then provably the 20 nearest, or when the covered radius reaches the requested radius, since the block then holds the whole circle. Otherwise it moves to the next shorter length, with cells about 32 times larger. The covered radius is taken 1% short, a margin for the flat approximation of a cell. Before it scans a block the node counts it from the counts in the map’s inner nodes; if the larger block holds more than 50,000 entries it adds rings of cells at the current length instead. A search with a category scans the map ordered by category, so it reads only that category.',
         tradeoff:
-          'Downtown, the first block holds about 3,000 entries and the search ends there, so the CPU per search falls by more than a hundred times. The price is a little logic, a second ordered map that doubles the memory of the entries, and a few wasted scans when a search steps up a level. A density tree such as a quadtree would get the same effect with a structure that is harder to update in place.',
+          'Downtown, the first block holds about 3,000 entries and the search ends there, so the CPU per search falls by more than a hundred times. The price is a little logic, a second ordered map that doubles the memory of the entries, from about 12 GB to about 16 GB a node, and a few wasted scans when a search steps up a level. A density tree such as a quadtree would get the same effect with a structure that is harder to update in place.',
         nodes: ['users', 'search'],
         travel: [['users', 'search']],
         short: 'Grow cells',
@@ -346,7 +346,7 @@ export const proximitySearch: Design = {
       {
         title: 'Every change reaches every node, by version',
         narration:
-          'The table’s change stream holds every committed write in order per item. A relay function reads it and writes one compact change record per write to a log of 12 partitions keyed by place id, which each search node reads in full from its own position. A node applies a record only if its version is newer than the one it holds: it removes the old entries, inserts the new ones and updates the place map. Every 5 seconds each node also writes a heartbeat item to the table, and the time it takes for heartbeats to come back through the stream, the relay and the log is the node’s measured index age.',
+          'The table’s change stream holds every committed write in order per item. A relay function reads it and writes one compact change record per write to a log of 12 partitions keyed by place id, which each search node reads in full from its own position. A node applies a record only if its version is newer than the one it holds: it removes the old entries, inserts the new ones and updates the place map. Every 20 seconds each node also writes one heartbeat item per log partition to the table, and the time it takes for heartbeats to come back through the stream, the relay and the log is the node’s measured index age.',
         tradeoff:
           'Reading the table’s own stream instead of publishing from the API removes the dual write: a commit is in the stream whether the API crashed after it or not. Delivery is at least once, made harmless by the place version: a relay retry writes duplicates, and a node drops any record not newer than what it holds, so repeats and reordering change nothing. The log is a separate system to run, needed because the stream should have at most two readers per shard and here every search node, 15 and one more during a deploy, needs every change.',
         nodes: ['db', 'relay', 'log', 'search'],
@@ -517,7 +517,7 @@ export const proximitySearch: Design = {
           from: 'node',
           to: 'table',
           label: 'BatchGetItem ConsistentRead=true [p91]',
-          note: 'A strongly consistent read, so the fill holds at least the newest committed version at the time of the read. At most 200 reads in flight per node, each with a 20 ms limit; a result over the limit is returned with its short name only and partial: true.',
+          note: 'A strongly consistent read, so the fill holds at least the newest committed version at the time of the read. Each node spends at most 3,000 table reads a second from a token bucket, so even the 16 nodes of a deploy stay under the 50,000 the table is warmed for, and gives each read 20 ms; a result with no token or over the limit is returned with its short name only and partial: true.',
         },
         {
           from: 'node',
@@ -678,7 +678,7 @@ export const proximitySearch: Design = {
           from: 'api',
           to: 'table',
           label: 'transaction cancelled: idem#o7#k42 exists → GetItem it',
-          note: 'The condition on the key fails, so nothing is written. The record names p91, valid for 24 hours.',
+          note: 'The condition on the key fails, so nothing is written. The record names p91 and holds the hash of this same body, valid for 24 hours; a different body would be a 422.',
         },
         {
           from: 'api',
@@ -710,7 +710,7 @@ export const proximitySearch: Design = {
           from: 'api',
           to: 'table',
           label: 'UpdateItem p91 SET lat, lng, version = 8 IF version = 7 AND ownerId = o7',
-          note: 'The owner sent If-Match: 7. Answered 200 with the new place once the table has committed it.',
+          note: 'The owner sent If-Match: 7. Answered 200 with the new place once the table has committed it. Had the version moved on, the failed condition would return the current item, which becomes the body of the 412.',
         },
         {
           from: 'table',
@@ -857,7 +857,7 @@ export const proximitySearch: Design = {
           from: 'node',
           to: 'node',
           label: 'apply up to about 15 h 20 min of records by version',
-          note: 'About 9 h 20 min and 6.8 million records when every run succeeds; with one missed run, which Snapshot old allows, about 15 h 20 min and 11.2 million records at the peak rate, about 2 minutes at 100,000 a second, well inside the 15-minute hook.',
+          note: 'About 9 h 20 min and 7.0 million records when every run succeeds; with one missed run, which Snapshot old allows, about 15 h 20 min and 11.5 million records at the peak rate, about 2 minutes at 100,000 a second, well inside the 15-minute hook.',
         },
         {
           from: 'node',
@@ -973,7 +973,7 @@ export const proximitySearch: Design = {
           from: 'node',
           to: 's3',
           label: 'daily, staggered: load the newest snapshot beside the live index',
-          note: 'Nodes take turns, one about every 96 minutes, with the build held to 2 of 8 cores. A node starts or continues a reload only while at least 14 targets are healthy, which it checks with DescribeTargetHealth every minute: with 14 in rotation each carries about 2,140 reads a second, and the reloading node’s 6 free cores still cover that. The live index keeps serving and applying records throughout.',
+          note: 'Nodes take turns, one about every 96 minutes, with the build held to 2 of 8 cores. A node’s turn is its rank among the registered instance ids, modulo 15, which it reads from the DescribeTargetHealth call below: slot k starts k × 96 minutes into the UTC day. A replacement can shift the ranks so that two nodes share a slot once, which is harmless because a reload is in place. A node starts or continues a reload only while at least 14 targets are healthy, which it checks with DescribeTargetHealth every minute: with 14 in rotation each carries about 2,140 reads a second, and the reloading node’s 6 free cores still cover that. The live index keeps serving and applying records throughout.',
         },
         {
           from: 'node',
@@ -1237,7 +1237,7 @@ export const proximitySearch: Design = {
       {
         property: 'Owner writes',
         promise:
-          'A 2xx means the place table has committed the write. Every update and delete is conditional on the version the owner read and on the owner, and adds 1 to the version, so a place has one strictly increasing history and a conflicting edit gets a 412. A create is one transaction with its idempotency key, so a retry within 24 hours returns the same place.',
+          'A 2xx means the place table has committed the write. Every update and delete is conditional on the version the owner read and on the owner, and adds 1 to the version, so a place has one strictly increasing history and a conflicting edit gets a 412 with the current place and version, read by that same write and not from the cache. A create is one transaction with its idempotency key, so a retry within 24 hours returns the same place.',
       },
       {
         property: 'Change delivery',
@@ -1292,12 +1292,12 @@ export const proximitySearch: Design = {
       'A stable result set across pages. A place edited between two pages can be skipped or shown twice.',
       'A complete answer in every dense case. A search that reaches 50,000 scanned entries returns what it can prove and says complete: false.',
       'Details within seconds after a cache failover. Writes the failover lost serve old details for up to 10 minutes.',
-      'Full details while the cache is down. Searches return names from the index with partial: true, and details reads go to the table under a limit per node.',
+      'Full details while the cache is down or cold. With the cache down, searches return names from the index with partial: true and details reads go to the table. With the cache cold, a node fills only what its 3,000 table reads a second allow and returns the rest with partial: true.',
       'Idempotency beyond 24 hours. A create retried later with the same key may create a second place, since the table removes the expired key within a few days of its expiry.',
       'Ranking by anything but distance.',
       'Accuracy to the ellipsoid. Distances are on a sphere, within about 0.5%.',
       'That heartbeats cover every shard of the table’s stream. They land on whatever stream shards their items hash to, so a relay stuck on one shard that carries no heartbeat leaves IndexAge normal; Relay behind, which reads the oldest iterator age across shards, still pages.',
-      'Searches during the loss of a second zone at peak. 5 healthy nodes carry half the peak, and with fewer than 10 healthy the load balancer spreads traffic over every registered node, so many requests fail until added nodes are in rotation, about 5 minutes after they start.',
+      'Searches during the loss of a second zone at peak. 5 healthy nodes carry half the peak, and with fewer than 10 healthy the load balancer spreads traffic over every registered node, so about two thirds of requests go to dead nodes and fail until added nodes are in rotation, about 5 minutes after they start.',
     ],
   },
   failures: [
@@ -1348,9 +1348,9 @@ export const proximitySearch: Design = {
     {
       scenario: 'The cache cluster is unavailable.',
       impact:
-        'Searches still answer from the index with short names and partial: true. Details reads go to the table, at most 200 in flight per node with a 20 ms limit, so the table sees a bounded load instead of 505,000 reads a second.',
+        'Searches still answer from the index with short names and partial: true, and skip the table. Details reads go to the table: 5,000 a second at peak, 500 on each node when 10 carry it, inside each node’s token bucket of 3,000 table reads a second. That bucket keeps the table under the 50,000 reads a second it is warmed for, instead of the 505,000 lookups the cache was taking.',
       detection:
-        'Cache errors and partial answers counted by every node; ElastiCache metrics and events; ReadThrottleEvents on the table if the limit is set too high.',
+        'Cache errors and partial answers counted by every node; ElastiCache metrics and events; ReadThrottleEvents on the table if the cap per node is set too high.',
       recovery:
         'Nodes stop calling the cache for 30 seconds after errors pass 5% in 10 seconds and then try again. The cache refills from misses when it is back.',
     },
@@ -1369,7 +1369,7 @@ export const proximitySearch: Design = {
       detection:
         'HealthyHostCount on both target groups, UnderReplicatedPartitions on the log, ElastiCache failover events.',
       recovery:
-        'While the zonal shift is active the group launches only in healthy zones; the on-call raises the desired count by 5 after Search nodes short pages, and the new nodes join after loading a snapshot, about 5 minutes. Until they do, a further loss leaves fewer than 10 healthy, the load balancer then spreads traffic over every registered node, healthy or not, and some requests fail.',
+        'While the zonal shift is active the group launches only in healthy zones; the on-call raises the desired count by 5 after Search nodes short pages, and the new nodes join after loading a snapshot, about 5 minutes. Until they do, a further loss leaves fewer than 10 healthy, the load balancer then spreads traffic over every registered node, healthy or not, and about a third of requests go to nodes that cannot answer and fail.',
     },
     {
       scenario: 'The snapshot builder fails, or the export takes longer than 3 hours.',
@@ -1393,7 +1393,7 @@ export const proximitySearch: Design = {
     {
       scenario: 'A poison change record makes apply throw, or hang, on every node at once.',
       impact:
-        'A record that throws is retried twice and skipped on each node within a second, and that one place is wrong until the first reload from a snapshot exported after it, up to about a day and a half. A record that hangs stops every apply loop together: after 120 seconds each watchdog restarts its process, every node is out of rotation for about 5 minutes, and searches fail meanwhile. On the replay each node skips the offset it had noted on local disk, so it happens once, not in a loop. A node launched later from a snapshot exported before that record has no note, so it restarts once more before it skips it, a bounded cost inside its 15-minute launch hook; once is per node.',
+        'A record that throws is retried twice and skipped on each node within a second, and that one place is wrong until the first reload from a snapshot exported after it, up to about a day and a half. A record that hangs stops every apply loop together: after 120 seconds each watchdog restarts its process, every node is out of rotation for about 5 minutes, and searches fail meanwhile. Staggering the restarts would not save requests: with fewer than 10 healthy the load balancer sends traffic to every registered node, so restarting 5 at a time would fail a third of the requests for three times as long; avoiding that takes nodes that deregister before they restart, which this design does not build. On the replay each node skips the offset it had noted on local disk, so it happens once, not in a loop. A node launched later from a snapshot exported before that record has no note, so it restarts once more before it skips it, a bounded cost inside its 15-minute launch hook; once is per node.',
       detection:
         'Records skipped from RecordsSkipped, and for a hang Search errors, Search nodes short and Index stale together.',
       recovery:
@@ -1402,7 +1402,7 @@ export const proximitySearch: Design = {
   ],
   capacity: {
     assumptions: [
-      '50 million daily users with about 17 searches each. The peak is 2.5 times the average.',
+      '50 million daily users with about 17 searches each. Searches peak at 2.5 times their average, owner writes at about 3.5 times theirs.',
       'A search shows a page of 20, and about one search in five opens a place.',
       '100 million places in 200 categories. Owner writes: 10% creates, 85% updates, 5% deletes.',
       'A place item is about 1 KB. A change record is about 100 bytes, a snapshot record about 51 bytes.',
@@ -1460,22 +1460,27 @@ export const proximitySearch: Design = {
       {
         label: 'Table reads on misses',
         value: 'about 25,000 strongly consistent reads a second at peak',
-        math: '5% × 505,000 ≈ 25,250 items/s × 1 read unit for a 1 KB item read strongly. The on-demand table is pre-warmed to 50,000 reads a second, above the 12,000 a new one starts with, and its per-table quota is raised from the default 40,000 read request units.',
+        math: '5% × 505,000 ≈ 25,250 items/s × 1 read unit for a 1 KB item read strongly. The on-demand table is pre-warmed to 50,000 reads a second, above the 12,000 a new one starts with, and its per-table quota is raised from the default 40,000 read request units. Each node’s token bucket allows 3,000 table reads a second: the normal miss load is 25,250 ÷ 15 ≈ 1,700 a node, about 2,500 when 10 nodes carry the peak, and the 16 nodes of a deploy add up to 48,000, under the 50,000. Details reads take their tokens first; a search fills what is left and returns the rest as partial.',
+      },
+      {
+        label: 'Cache memory',
+        value: 'about 17 GB of keys at most, in 4 primaries of 26 GiB',
+        math: 'A key lives 10 minutes from its fill: 25,250 fills/s × 600 s ≈ 15M keys at most, × about 1.1 KB with its version and overhead ≈ 17 GB, about 16% of the 4 × 26.32 GiB of the primaries.',
       },
       {
         label: 'Table writes',
-        value: 'about 260 write units a second at peak',
-        math: 'Creates 10% × 200 = 20/s × 2 items × 2 for a transaction = 80; updates and deletes 180 × 1 = 180; heartbeats 15 ÷ 5 s = 3. Total ≈ 263.',
+        value: 'about 270 write units a second at peak',
+        math: 'Creates 10% × 200 = 20/s × 2 items × 2 for a transaction = 80; updates and deletes 180 × 1 = 180; heartbeats 15 nodes × 12 items ÷ 20 s = 9. Total ≈ 269.',
       },
       {
         label: 'Change log',
-        value: 'about 530 MB a day, 11 GB on the brokers',
-        math: '5M writes + 260,000 heartbeats ≈ 5.26M × 100 B ≈ 526 MB a day; × 7 days ≈ 3.7 GB; × 3 replicas ≈ 11 GB.',
+        value: 'about 580 MB a day, 12 GB on the brokers',
+        math: '5M writes + 9 heartbeats/s × 86,400 s ≈ 780,000 heartbeats ≈ 5.78M × 100 B ≈ 578 MB a day; × 7 days ≈ 4.0 GB; × 3 replicas ≈ 12 GB. The 250,000 purge records a day carry only an id and a version, a few MB, and are left out.',
       },
       {
         label: 'Heartbeats',
-        value: 'one per partition about every 4 seconds',
-        math: 'Each node writes one every 5 s and rotates over the 12 partitions: 15 ÷ 5 = 3 a second, so a partition gets one every 12 ÷ 3 = 4 s. With 10 nodes, every 6 s.',
+        value: 'one per partition at least every 20 seconds, usually every few seconds',
+        math: 'Each node writes one item per partition every 20 s, 12 in one batch: 15 × 12 ÷ 20 = 9 a second. One node alone bounds the wait on every partition at 20 s, whatever the phases of the others. Nodes start at unrelated times, so a partition gets 15 heartbeats per 20 s, one every 1.3 s on average with a longest wait of about 4 s; with 10 nodes, 2 s and about 6 s.',
       },
       {
         label: 'Snapshot',
@@ -1485,8 +1490,8 @@ export const proximitySearch: Design = {
       {
         label: 'Replay on start',
         value:
-          'about 6.8 million records, about a minute; 11.2 million and about 2 minutes after one missed run',
-        math: 'The newest snapshot can be 6 hours between runs plus a 3-hour build plus the 15 minutes of export lag old, and the replay starts 5 minutes before T: about 9 h 20 min. 33,600 s × 200/s ≈ 6.7M at the peak rate, plus about 0.1M heartbeats ≈ 6.8M. ÷ 100,000/s ≈ 68 s. With one missed run the snapshot is 6 hours older: 15 h 20 min = 55,200 s × 200/s ≈ 11.0M plus about 0.2M heartbeats ≈ 11.2M, about 112 s.',
+          'about 7.0 million records, about a minute; 11.5 million and about 2 minutes after one missed run',
+        math: 'The newest snapshot can be 6 hours between runs plus a 3-hour build plus the 15 minutes of export lag old, and the replay starts 5 minutes before T: about 9 h 20 min. 33,600 s × 200/s ≈ 6.7M at the peak rate, plus 33,600 s × 9/s ≈ 0.3M heartbeats ≈ 7.0M. ÷ 100,000/s ≈ 70 s. With one missed run the snapshot is 6 hours older: 15 h 20 min = 55,200 s × 200/s ≈ 11.0M plus about 0.5M heartbeats ≈ 11.5M, about 115 s.',
       },
       {
         label: 'Freshness budget',
@@ -1502,7 +1507,7 @@ export const proximitySearch: Design = {
     implications: [
       'Reads outnumber writes 150 to 1, and the index fits in memory: a full copy per node turns every search into local work and every write into 15 small applies.',
       'The radius does not bound the work; density does. Growing cells from small to large and the 50,000-entry limit are what keep a downtown search under a millisecond of index work.',
-      'Hydration, not the index, is the largest load: 505,000 cache lookups a second. A 1-point drop in the hit rate adds about 5,000 table reads a second, which is why the table is pre-warmed to twice the normal miss load and nodes cap their reads.',
+      'Hydration, not the index, is the largest load: 505,000 cache lookups a second. A 1-point drop in the hit rate adds about 5,000 table reads a second, which is why the table is pre-warmed to twice the normal miss load and each node caps its table reads at 3,000 a second.',
       'The change stream is small, about 200 records a second, so the log’s job is many readers and 7 days of history, not throughput.',
       'The fleet is 15 nodes where 10 carry the peak, so a zone can go. A deploy replaces one node at a time with an instance refresh at 100% minimum and 110% maximum healthy. A launch hook keeps each new node out of service until it has loaded a snapshot and caught up, and a 2-minute default instance warmup follows, so a new node is in rotation before an old one leaves; a deploy of 15 nodes takes about two hours. The daily reloads happen in place and never take a node out.',
       'A snapshot every 6 hours keeps a start under 5 minutes; the log’s 7 days give the builder days of slack before a node cannot start.',
@@ -1519,7 +1524,7 @@ export const proximitySearch: Design = {
           'Amazon EC2 Auto Scaling group of 15 r7g.2xlarge instances (8 vCPU, 64 GiB), 5 per zone, with EC2 status checks only and zonal shift with zonal autoshift (ignore unhealthy in the impaired zone), behind an Application Load Balancer with AWS WAF',
         why: 'Each instance holds the whole index, about 16 GB, and needs room for a second copy during a reload, which is why these are memory-sized instances and not small tasks. The load balancer checks /health every 5 seconds with 3 checks to leave and 3 to return, and a 30-second deregistration delay. A launch lifecycle hook, completed by the node once it is less than 5 seconds behind its log, keeps a new node out of the load balancer while it loads. Deploys use an instance refresh with 100% minimum and 110% maximum healthy and a 2-minute default instance warmup. A watchdog restarts the search process when its apply loop has not pinged for 120 seconds, which it does only while applying records or waiting on a fetch, and the target group sends traffic to all nodes only when fewer than 10 are healthy, its minimum healthy targets count.',
         watch:
-          'ALB RequestCount, TargetResponseTime, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count, HealthyHostCount and UnHealthyHostCount; EC2 CPUUtilization and StatusCheckFailed. Custom per node: NodeBehindLog, IndexAge, records dropped as not newer, scan limit hits, partial answers, RecordsSkipped and IndexDriftPlaces.',
+          'ALB RequestCount, TargetResponseTime, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count, HealthyHostCount and UnHealthyHostCount; EC2 CPUUtilization and StatusCheckFailed. Custom per node: NodeBehindLog, IndexAge, records dropped as not newer, scan limit hits, PartialAnswers, RecordsSkipped and IndexDriftPlaces.',
       },
       {
         part: 'Place API',
@@ -1532,7 +1537,7 @@ export const proximitySearch: Design = {
       {
         part: 'Place table',
         service:
-          'Amazon DynamoDB, on-demand, pre-warmed to 50,000 reads a second with the per-table read quota raised above its default 40,000; partition key placeId; point-in-time recovery on; a stream with new and old images; TTL on expiresAt',
+          'Amazon DynamoDB, on-demand, pre-warmed to 50,000 reads a second with the per-table read quota raised above its default 40,000; a string partition key with a type prefix (place#, idem# or hb#); point-in-time recovery on; a stream with new and old images; TTL on expiresAt',
         why: 'The source of truth. Conditional writes give every place a strictly increasing version, the stream carries every committed write in order per item, TTL removes tombstones after 30 days, and point-in-time recovery is what the export needs.',
         watch:
           'ThrottledRequests and SystemErrors per operation, ReadThrottleEvents, ConditionalCheckFailedRequests, TransactionConflict, ConsumedReadCapacityUnits, ConsumedWriteCapacityUnits, SuccessfulRequestLatency and WriteKeyRangeThroughputThrottleEvents.',
@@ -1590,6 +1595,7 @@ export const proximitySearch: Design = {
       'DynamoDB export to S3 needs point-in-time recovery, can export any time in its window, consumes no read capacity, and has no guaranteed completion time.',
       'TTL deletes expired items within a few days of the expiry. The stream record of such a delete has userIdentity type Service and principal dynamodb.amazonaws.com.',
       'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A new on-demand table sustains 4,000 writes and 12,000 reads a second, so this one is pre-warmed. The default per-table quota of an on-demand table is 40,000 read and 40,000 write request units a second, adjustable, so it is raised before the table is warmed to 50,000 reads. A transactional write costs twice, and a strongly consistent read of up to 4 KB costs 1 read unit.',
+      'UpdateItem with ReturnValuesOnConditionCheckFailure set to ALL_OLD returns the item as it is when the condition fails, inside the error and without consuming read capacity. That is where the body of a 412 comes from.',
       'In a BatchGetItem, ThrottledRequests is incremented only if every item in the batch is throttled; each throttled item increments ReadThrottleEvents, which has a TableName dimension. Throttle metrics have a data point only in a minute with a throttle, and an alarm on an AWS/DynamoDB metric defaults to ignoring missing data, so the alarm reads FILL(ReadThrottleEvents, 0) through metric math and never sees a missing point.',
       'An Application Load Balancer health check runs every 5 to 300 seconds, with 2 to 10 checks to change state. By default it sends traffic to all targets only when none is healthy; target_group_health.unhealthy_state_routing.minimum_healthy_targets.count, here 10, raises that threshold, and with cross-zone load balancing on it counts the targets of all zones together. When both a DNS failover and a routing failover threshold are set, the DNS one must be at least the routing one, so this design turns DNS failover off for the group.',
       'Auto Scaling zonal shift, started by hand or by ARC zonal autoshift, makes the group launch new capacity only in healthy zones; with ignore unhealthy, as AWS suggests for a prescaled group, it does not replace instances in the impaired zone. EC2 status checks can stay healthy in a zone impairment, which is why the group does not rely on them there.',
@@ -1601,7 +1607,7 @@ export const proximitySearch: Design = {
       'Amazon S3 returns a stored object to any read or listing that starts after the write was acknowledged, and supports at least 3,500 writes and 11,000 reads a second per prefix.',
       'EventBridge Scheduler starts its targets with 60-second precision.',
       'A CloudWatch alarm reads more data points than its evaluation periods. For an alarm that needs every point to breach and treats missing data as breaching, silence fires it only once the last real point has left that range; an M-of-N alarm can fire sooner, because filled points count toward its M. Those delays are written here as a few minutes.',
-      'CloudWatch treats data points published with the same namespace, name and dimensions by many sources as one metric, so the Maximum statistic of a node metric with no dimensions is the largest value any node published in the period. That is why IndexAge, SnapshotAgeHours, IndexDriftPlaces, IndexReloadAgeHours and RecordsSkipped are published without a node dimension: each alarm reads one series and needs no metric math across nodes.',
+      'CloudWatch treats data points published with the same namespace, name and dimensions by many sources as one metric, so the Maximum statistic of a node metric with no dimensions is the largest value any node published in the period. That is why IndexAge, PartialAnswers, SnapshotAgeHours, IndexDriftPlaces, IndexReloadAgeHours and RecordsSkipped are published without a node dimension: each alarm reads one series and needs no metric math across nodes.',
     ],
   },
   slos: [
@@ -1621,7 +1627,7 @@ export const proximitySearch: Design = {
       objective: 'Index freshness',
       target: 'In 99.5% of minutes the index is at most 60 s behind the table, over 28 days',
       measure:
-        'IndexAge: now minus the write time of the newest heartbeat a node has applied, taken on each partition, the largest over its 12 partitions published every 10 seconds by every node in rotation into one metric with no dimensions. A minute is good when the Maximum statistic of that metric, the oldest partition on any node, is at most 60 s; a minute with no data counts as missed. The usual value is 2 to 8 s.',
+        'IndexAge: now minus the write time of the newest heartbeat a node has applied, taken on each partition, the largest over its 12 partitions published every 10 seconds by every node in rotation into one metric with no dimensions. A minute is good when the Maximum statistic of that metric, the oldest partition on any node, is at most 60 s; a minute with no data counts as missed. The usual value is 2 to 8 s: the second or two of the path plus the wait for the next heartbeat, which one node alone bounds at 20 s.',
     },
   ],
   alarms: [
@@ -1637,7 +1643,7 @@ export const proximitySearch: Design = {
       metric:
         'On the Place API ALB, over 5 minutes: the same ratio above 0.04% with the same rules while RequestCount is at least 2,500, or p99.96 TargetResponseTime above 250 ms',
       meaning:
-        'Owners cannot save: tasks are down or the table refuses or throttles writes. 250 ms is tighter than the 300 ms target. The minimum count matters only below 2,500 requests in 5 minutes, where a single 5xx would pass 0.04%; in the usual few thousand one 5xx stays under the threshold anyway. A missing ratio still counts as breaching. The quietest hours still carry about 10 writes a second, about 3,000 in 5 minutes, so the ratio clause is on except in an unusual lull, when the latency clause still watches.',
+        'Owners cannot save: tasks are down or the table refuses or throttles writes. 250 ms is tighter than the 300 ms target. The minimum count matters only below 2,500 requests in 5 minutes, where a single 5xx would pass 0.04%; at the usual 18,000 or so one 5xx stays under the threshold anyway. A missing ratio still counts as breaching. The quietest hours still carry about 10 writes a second, about 3,000 in 5 minutes, so the ratio clause is on except in an unusual lull, when the latency clause still watches.',
     },
     {
       name: 'Index stale',
@@ -1651,7 +1657,7 @@ export const proximitySearch: Design = {
       metric:
         'Lambda IteratorAge Maximum for the relay above 60 s for 5 consecutive 1-minute periods; missing data counts as breaching',
       meaning:
-        'The relay is failing a batch again and again or cannot keep up, and the shard waits behind it. Heartbeats put a record in the stream every few hundred milliseconds, so silence means the relay is not running. It pages about a day before records could leave the stream, and returns to OK once the age is under 60 s.',
+        'The relay is failing a batch again and again or cannot keep up, and the shard waits behind it. Heartbeats put records in the stream at least every 20 seconds and usually every second or two, so a minute with no data point means the relay is not running. It pages about a day before records could leave the stream, and returns to OK once the age is under 60 s.',
     },
     {
       name: 'Search nodes short',
@@ -1689,11 +1695,11 @@ export const proximitySearch: Design = {
         'A change record made apply throw or hang and was skipped, so its place is wrong on the nodes that skipped it until their first reload from a snapshot exported after it, up to about a day and a half. A ticket, not a page: the record and the code are a bug to fix. It returns to OK after a 5-minute period with no skip.',
     },
     {
-      name: 'Table reads throttled',
+      name: 'Details reads limited',
       metric:
-        'DynamoDB ReadThrottleEvents on the place table (TableName), read as FILL(ReadThrottleEvents, 0) through metric math so that a minute without throttles is a 0, above 0 in 3 of 5 1-minute periods',
+        'Custom, from the search nodes: Sum of PartialAnswers, one metric with no dimensions that counts the searches answered with partial: true, above 15,000 in 3 of 5 1-minute periods, missing data counted as not breaching; or DynamoDB ReadThrottleEvents on the place table (TableName), read as FILL(ReadThrottleEvents, 0) through metric math so that a minute without throttles is a 0, above 0 in 3 of 5 1-minute periods',
       meaning:
-        'Cache misses exceed what the table was warmed for, usually after a cache flush or failover. ReadThrottleEvents counts each throttled item of a BatchGetItem, which ThrottledRequests would count only if every item of the batch were throttled. Nodes cap their reads, so users see partial answers, not errors. It returns to OK when a few minutes pass without throttles.',
+        'Users are getting short names without details. The first clause is 1% of the searches of a peak minute, 25,000 × 60 × 1% = 15,000: the cache is down, or it is cold after a flush or a failover and misses pass the 3,000 table reads a second each node allows itself. The second clause means the table throttled reads although the caps add up to at most 48,000 a second on a table warmed for 50,000, so the cap or the size of the fleet no longer matches the table. ReadThrottleEvents counts each throttled item of a BatchGetItem, which ThrottledRequests would count only if every item of the batch were throttled. A throttled read runs out its 20 ms and its result is returned as partial, so users see partial answers, not errors. It returns to OK when a few minutes pass under both thresholds.',
     },
   ],
   evolution: {
@@ -1702,7 +1708,7 @@ export const proximitySearch: Design = {
       'At 10x searches (250,000 a second at peak), the fleet grows to about 150 nodes, 100 for the peak and half again for a zone, and the cache to many more shards. Edge caching of popular areas becomes worth its staleness for anonymous first pages.',
       'At 2x places (about 200 million), the double copy during a reload, about 61 GB, no longer fits comfortably in 64 GiB. The index is split by cell range into shards, each with its own replicated set of nodes, and a router sends a search to the shards its block touches.',
       'At 10x owner writes, the change log stays small, but the 10x search fleet of about 150 nodes, each applying every change and each a reader of the log, becomes the cost; shards help here too, since a node applies only its range.',
-      'At 100x, one Region is too far from most users. Each Region runs its own table replica, relay, log and nodes, and an edit reaches other Regions through table replication with its version intact.',
+      'With users on several continents, or a requirement to survive the loss of a Region, whatever the scale, one Region is no longer enough. Each Region runs its own table replica, relay, log and nodes, and an edit reaches other Regions through table replication with its version intact.',
     ],
     firstBottleneck:
       'Hydration. 505,000 cache lookups a second at peak dwarf the index work, and the table behind the cache sees every point of hit rate lost. The second is the memory of a node: the full copy is attractive exactly until a second copy during a reload stops fitting.',
