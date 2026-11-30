@@ -4,7 +4,7 @@ export const topK: Design = {
   slug: 'top-k',
   title: 'Top-K trending items',
   summary:
-    'Count billions of views a day and answer "what are the top 100 items in the last hour, the last 24 hours, today and this week?" from memory: a live ranking that is at most a minute behind and counts every record in the log one time, and an exact daily ranking rebuilt from the raw events that replaces it.',
+    'Count billions of views a day and answer "what are the top 100 items in the last hour, the last 24 hours, today and the last 7 days?" from memory: a live ranking that is normally 10 to 30 seconds behind, says how old it is, and counts every record in the log one time, and an exact daily ranking rebuilt from the raw events that replaces it.',
   difficulty: 'Hard',
   minutes: 14,
   requirements: {
@@ -215,7 +215,7 @@ export const topK: Design = {
         narration:
           'A client posts a view with an event id it chose. The ingest service checks the token and the shape, replaces an unknown category or region with other, and appends the event to a log of 64 partitions, picked by a hash of the event id. The log is told to acknowledge only when at least two of the three replicas of the partition, in different Availability Zones, have the record, and the 202 waits for that. If no acknowledgement comes within 2 seconds the answer is 503 and the client sends the same event again later. Nothing is counted yet.',
         tradeoff:
-          'One append is the only write in the request, so intake depends on nothing but the log and there is no second step to lose after it. The cost is that a view shows in the ranking seconds later, and that a retry after a lost answer puts the same event in the log twice. Partitioning by event id spreads a viral item evenly over all 64 partitions and puts both copies of a repeated event in the same one; the price is that events of one item are scattered, so something downstream has to bring them together.',
+          'One append is the only write in the request, so intake depends on nothing but the log and there is no second step to lose after it. The cost is that a view shows in the ranking seconds later, and that a retry after a lost answer puts the same event in the log twice. Partitioning by event id spreads a viral item evenly over all 64 partitions and puts both copies of a repeated event in the same one, which nothing here relies on, though it would let a reading task drop repeats over a short window without another shuffle; the price is that events of one item are scattered, so something downstream has to bring them together.',
         nodes: ['clients', 'ingest', 'log'],
         travel: [
           ['clients', 'ingest'],
@@ -276,7 +276,7 @@ export const topK: Design = {
       {
         title: 'Group a second of events before the shuffle',
         narration:
-          'Each reading task now keeps a small table before it sends anything on: counter key and minute to a count. It empties the table downstream every second, when it reaches 10,000 entries, and before its state is saved. The viral item becomes one record per key per reading task per second, 96 records a second in all, each carrying a count in the thousands. The hot counter task is back to its usual 14,000 records a second.',
+          'Each reading task now keeps a small table before it sends anything on: counter key and minute to a count. It empties the table downstream every second, when it reaches 10,000 entries, and before its state is saved. The viral item becomes one record per key per reading task per second, 96 records a second in all, each carrying a count in the thousands. The hot counter task is back to at most its usual 14,000 records a second.',
         tradeoff:
           'The grouping adds up to a second of delay and removes the hot key without changing who owns a count. It sits inside the stream job, after the log, so the raw events in the log are untouched and a crash loses nothing: the table is emptied before its state is saved, and whatever it held after that is read again from the log. For the long tail it saves nothing, since most items appear once a second or less, so the counter tasks are still sized for all 450,000 increments.',
         nodes: ['log', 'counters'],
@@ -320,7 +320,7 @@ export const topK: Design = {
         narration:
           'Every 10 seconds each counter task scans its keys, about 1.6 million of them, sums the buckets that are inside each window and keeps the 100 largest items per scope and window. It sends those lists, 303 per task, to the merger with its watermark. The merger holds the latest list of every task and, every 10 seconds, takes the 100 largest across the 32 lists of a scope and window. Ties are broken by item id, so the order is always defined.',
         tradeoff:
-          'Sending lists and not counts cuts the traffic to 970 small records a second, and the result is the true top 100 of the live counts, because a key lives on one task: an item in the global top 100 has fewer than 100 items above it anywhere, so also on its own task. Recomputing the totals on every scan is what makes it safe when counts go down as buckets leave a window; a heap that only saw increases would keep an item that has fallen. The cost is a full scan of the state every 10 seconds, which grows with the number of keys and not with traffic.',
+          'Sending lists and not counts cuts the traffic to 970 small records a second, and the result is the true top 100 of the live counts, because a key lives on one task: an item in the global top 100 has fewer than 100 items above it anywhere, so also on its own task. Recomputing the totals on every scan is what makes it safe when counts go down as buckets leave a window; a heap that only saw increases would keep an item that has fallen. The cost is a full scan of the state every 10 seconds, which grows with the number of keys and not with traffic. In Flink the scan is a custom operator that walks the keyed state of its task on a processing-time timer, not one timer per key.',
         nodes: ['counters', 'merger'],
         travel: [['counters', 'merger']],
         short: 'Merge lists',
@@ -387,7 +387,7 @@ export const topK: Design = {
         narration:
           'Every 60 seconds the job stores a checkpoint: the offset of each partition together with every bucket and the merger’s lists, as of the same instant. A counter task dies. The service restarts the job from the newest checkpoint, about 90 seconds later, and the readers start again from the stored offsets, so every record after the checkpoint is counted again into state that had not counted it yet. The job is up to about 150 seconds behind, the 60 seconds between checkpoints plus the few seconds a checkpoint takes plus the restart, and reads at three times the peak rate, so it catches up in about 75 seconds. Until its watermark passes the asOf already in the table, its writes are refused by the condition and readers keep the last ranking.',
         tradeoff:
-          'Storing offsets and counts together is what makes a replay count each record one time; committing offsets and counts separately would count some twice or skip them. The price is staleness, not error: the ranking is up to about 2 minutes old during a restart at peak, which uses about 3 minutes of the 201 minutes in 28 days that the freshness objective allows. A deploy of the job costs the same.',
+          'Storing offsets and counts together is what makes a replay count each record one time; committing offsets and counts separately would count some twice or skip them. The price is staleness, not error: the ranking is up to about 2.5 minutes old during a restart at peak, which uses about 3 minutes of the 201 minutes in 28 days that the freshness objective allows. A deploy of the job costs at most the same.',
         nodes: ['log', 'counters', 'ckpt', 'table'],
         travel: [
           ['counters', 'ckpt'],
@@ -703,7 +703,7 @@ export const topK: Design = {
           from: 'job',
           to: 'table',
           label: 'PutItem 1h/all asOf=12:00:35',
-          note: 'Accepted once the watermark passes 12:00:33, about 15 seconds after the job is back. Here the job is 130 seconds behind and reads at three times the peak rate, so it is level again in about 65 seconds. The worst case, a failure just before a checkpoint, is 150 seconds behind and 75 to catch up, with rankings up to about 2 minutes old on the way.',
+          note: 'Accepted once the watermark passes 12:00:33, about 15 seconds after the job is back. Here the job is 130 seconds behind and reads at three times the peak rate, so it is level again in about 65 seconds. The worst case, a failure just before a checkpoint, is 150 seconds behind and 75 to catch up, with rankings up to about 2.5 minutes old on the way.',
         },
       ],
     },
@@ -1240,7 +1240,7 @@ export const topK: Design = {
       'A full 24 hours in the 24-hour window. It covers the current hour and the 23 before it, so between 23 and 24 hours, and it drops an hour at once. The last-hour window is the same at a smaller scale: the current minute and the 59 before it, so between 59 and 60 minutes.',
       'Counting by the time of the view. An event sent three hours late counts in the minute and on the day it arrived, in both rankings.',
       'Acceptance while a partition has fewer than two in-sync replicas. Events whose id hashes to it, 1 in 64, are answered 503 until the partition is back, and their clients keep trying.',
-      'Fresh rankings during a restart or a deploy of the stream job. A restart at peak leaves them up to about 2 minutes old, and a replay after a counting bug leaves them wrong for hours.',
+      'Fresh rankings during a restart or a deploy of the stream job. A restart at peak leaves them up to about 2.5 minutes old, and a replay after a counting bug leaves them wrong for hours.',
       'That the provisional ranking of a day is complete. If the last writes before 00:10 fail, its asOf is earlier than midnight and it lacks the last seconds of the day until the batch job replaces it.',
       'An exact ranking by a fixed time. It is normally published about an hour after midnight UTC; if the archive is behind, it waits, and a page goes out at 02:00.',
       'Exactness when a client repeats an event more than 24 hours later, or when the archive has a gap. The first is counted twice. The second leaves the day provisional until a person decides, and a day left provisional holds back the 7-day ranking of that day and of the six after it, which stays at its last version.',
@@ -1281,7 +1281,7 @@ export const topK: Design = {
     {
       scenario: 'A counter task, or the machine under it, dies.',
       impact:
-        'The whole job restarts from the newest checkpoint, about 90 seconds later, up to 150 seconds behind. Counts are not doubled and not short. Rankings are up to about 2 minutes old, and writes with an older asOf are refused until the job has caught up, about 75 seconds after it is back at peak.',
+        'The whole job restarts from the newest checkpoint, about 90 seconds later, up to 150 seconds behind. Counts are not doubled and not short. Rankings are up to about 2.5 minutes old, and writes with an older asOf are refused until the job has caught up, about 75 seconds after it is back at peak.',
       detection:
         'OldestLiveRowAge from the API tasks rises past 45 seconds; the Flink downtime metric is above 0. Ranking stale pages if it lasts 5 minutes, or if 7 minutes within 24 hours pass 60 seconds, so one clean restart does not and a third within 24 hours does.',
       recovery:
@@ -1402,17 +1402,17 @@ export const topK: Design = {
       {
         label: 'Scan',
         value: '1.56 million keys per task every 10 seconds',
-        math: '50M ÷ 32 = 1.56M keys; ÷ 10 s = 156,000 keys/s per task.',
+        math: '50M ÷ 32 = 1.56M keys; ÷ 10 s = 156,000 keys/s per task, on the same vCPU as the counting, so the 50,000 planned has to be load-tested with the scan running.',
       },
       {
         label: 'Local lists',
         value: '9,696 per round, about 970 a second',
-        math: '101 scopes × 3 windows = 303 lists per task; × 32 tasks = 9,696 every 10 s ≈ 970/s; × 4 KB ≈ 3.9 MB/s into the merger.',
+        math: '101 scopes × 3 windows = 303 lists per task; × 32 tasks = 9,696 every 10 s ≈ 970/s; × 4 KB ≈ 3.9 MB/s into the merger. For the first 10 minutes of a day the closed day’s 101 lists are sent as well, 404 per task.',
       },
       {
         label: 'Snapshot writes',
         value: '303 rows per round, about 152 write units a second',
-        math: '303 ÷ 10 s = 30.3 writes/s; × 5 units for a 5 KB row ≈ 152/s. One window key takes 101 × 5 ÷ 10 ≈ 51/s, against 1,000 per partition.',
+        math: '303 ÷ 10 s = 30.3 writes/s; × 5 units for a 5 KB row ≈ 152/s. One window key takes 101 × 5 ÷ 10 ≈ 51/s, against 1,000 per partition. For the first 10 minutes of a day the closed day’s 101 rows are written as well: 404 rows, about 202/s.',
       },
       {
         label: 'Rows in an API task',
@@ -1455,6 +1455,11 @@ export const topK: Design = {
         math: 'The day’s files, and the id column of the day before: 4.32 billion × 16 B = 69 GB. 50M keys × 30 B = 1.5 GB a day, about 1.1 TB for 2 years.',
       },
       {
+        label: 'Batch job size',
+        value: 'about 240 vCPUs for 20 minutes, a planning figure',
+        math: '216 + 69 = 285 GB read in 20 minutes ≈ 240 MB/s; at 1 MB/s per vCPU through a shuffle by id and one by key ≈ 240 vCPUs, to be confirmed by a load test. The default quota is 16.',
+      },
+      {
         label: 'Repeated events',
         value: 'about 4.3 million a day',
         math: '4.32 billion × 0.1% = 4.32 million records that the batch job drops and the live counts include.',
@@ -1492,7 +1497,7 @@ export const topK: Design = {
       {
         part: 'Event log',
         service:
-          'Amazon MSK Provisioned, 6 Standard brokers in three Availability Zones with 2,600 GiB each; one topic with 64 partitions, replication factor 3, min.insync.replicas 2, append-time timestamps, 72 hours of retention and unclean leader election turned off',
+          'Amazon MSK Provisioned, 6 Standard brokers, their size set by a load test, in three Availability Zones with 2,600 GiB each; one topic with 64 partitions, replication factor 3, min.insync.replicas 2, append-time timestamps, 72 hours of retention and unclean leader election turned off',
         why: 'The first durable write and the only input of both the live and the exact path. Three replicas in three zones with a minimum of two in sync let it take a broker or a zone failure without refusing or losing an acknowledged record. The broker’s append time is the clock of the whole design.',
         watch:
           'BytesInPerSec, MessagesInPerSec, CpuUser plus CpuSystem, KafkaDataLogsDiskUsed, UnderReplicatedPartitions, UnderMinIsrPartitionCount, OfflinePartitionsCount and ActiveControllerCount. MaxOffsetLag for the archiver’s consumer group and for the stream job’s.',
@@ -1562,14 +1567,14 @@ export const topK: Design = {
     ],
     limits: [
       'Managed Service for Apache Flink gives each KPU 1 vCPU, 4 GB of memory, of which 3 GB are heap, and 50 GB of disk for running state, and charges one more KPU per application for orchestration. The default quota is 64 KPUs per application and can be raised; this job uses 33.',
-      'Its defaults are a checkpoint every 60 seconds with at least 5 seconds between two, and changing them needs the checkpoint configuration set to custom. Checkpoints go to an S3 bucket the service owns, one is retained, and the state backend is RocksDB and cannot be changed. The checkpoint timeout is 60 minutes and at most one checkpoint runs at a time, and neither can be modified.',
+      'Its defaults are a checkpoint every 60 seconds with at least 5 seconds between two, and changing them needs the checkpoint configuration set to custom. Checkpoints go to an S3 bucket the service owns, one is retained, and the state backend is RocksDB, which application code cannot change; a support case can. The checkpoint timeout is 60 minutes and at most one checkpoint runs at a time, and neither can be modified.',
       'After a failure the service restarts the application from the newest checkpoint. It states no restart time, so the 90 seconds here are a planning figure. An update or a stop takes a snapshot, which is a Flink savepoint, when snapshots are enabled.',
       'The downtime metric is 0 while the job runs and above 0 while it is failing or recovering. Newer Flink versions on the service mark it as deprecated in favour of separate restarting and failing times, so the alarm that pages here is the age measured by the readers.',
       'The Flink Kafka source does not rely on offsets committed to the brokers for recovery. It commits them when a checkpoint completes only to expose progress, so the lag the brokers report for the stream job moves in steps of one checkpoint. The service publishes numberOfFailedCheckpoints, lastCheckpointDuration and lastCheckpointSize but no count of completed checkpoints, so the alarm reads the source’s commitsSucceeded, the total of successful offset commits, to see that checkpoints still complete.',
       'MSK’s default configuration for three zones sets the replication factor to 3 and min.insync.replicas to 2. On a cluster without tiered storage it also sets unclean.leader.election.enable to true, which would let an out-of-sync replica become leader and drop acknowledged records, so this design sets it to false.',
       'With acks=all the leader waits for the full set of in-sync replicas, and a produce is refused when fewer than min.insync.replicas are in sync. A topic set to log append time has each record’s timestamp overwritten with the broker’s local time at the append.',
       'A Kafka producer with idempotence enabled does not write a record twice when it retries inside one session. A new request from the client after a lost answer is a new record, which is why the event id exists.',
-      'MSK recommends at most 1,000 partition replicas per broker on the large and xlarge sizes, and keeping CpuUser plus CpuSystem under 60%. A Standard broker holds up to 16,384 GiB. This design has 32 replicas and 1.3 TB per broker.',
+      'MSK recommends at most 1,000 partition replicas per broker on the large and xlarge sizes and more on larger ones, and keeping CpuUser plus CpuSystem under 60%. A Standard broker holds up to 16,384 GiB. This design has 32 replicas and 1.3 TB per broker.',
       'MSK reports MaxOffsetLag per consumer group and topic at the default monitoring level, in records, and only while the group is stable or empty and has committed an offset. EstimatedMaxTimeLag is an estimate of the time to drain, not an age.',
       'A DynamoDB item is at most 400 KB and a query returns at most 1 MB per call; a window’s 101 rows are about 505 KB. A write costs 1 unit per KB, and a query is charged on the total size it reads, halved when eventually consistent.',
       'A conditional write that fails still consumes write units, by the size of the item, and is counted in ConditionalCheckFailedRequests. During a replay every refused row costs the same 5 units as an accepted one.',
