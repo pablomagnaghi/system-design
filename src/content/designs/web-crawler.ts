@@ -6,7 +6,7 @@ export const webCrawler: Design = {
   summary:
     'Fetch about 4,000 pages a second from 50 million hosts: lease a whole host to one fetcher with a conditional write so politeness holds across the fleet and across crashes, cache robots.txt for a day, store each raw page before parsing, drop exact duplicates by content hash, admit new links through a Bloom filter backed by a conditional put, bound traps per host, and recrawl each page at a rate that follows how often it changes.',
   difficulty: 'Hard',
-  minutes: 16,
+  minutes: 18,
   requirements: {
     functional: [
       'Start from seed URLs that operators add and crawl outward by following links.',
@@ -18,10 +18,11 @@ export const webCrawler: Design = {
     ],
     nonFunctional: [
       'Scale: 50 million hosts, 4 billion stored pages and about 6 billion URL records. 4,000 page fetches a second, about 10.4 billion every 30 days, plus about 580 robots.txt requests a second: about 4,580 requests a second to the web.',
-      'Recrawl: 10 million pages every 6 hours, 280 million weekly and 3.71 billion every 30 days, about 2,360 fetches a second. New URLs get the rest, about 1,640 a second; the frontier always holds more new URLs than that, and priority decides which go first.',
+      'Recrawl: 10 million pages every 6 hours, 280 million weekly and 3.71 billion every 30 days, about 2,360 fetches a second. New URLs get the rest, about 1,640 a second today; that share shrinks by about 52 a second for each day of crawling unless the fleet grows. The frontier always holds more new URLs than that, and priority decides which go first.',
       'Politeness: one request in flight per host. After each request finishes, wait the largest of 1 second, the robots.txt Crawl-delay (up to 60 s) and 5 times the last response time (up to 60 s). At most 5 requests a second per IP address, except addresses on a list of large shared networks. A page is requested only if robots.txt rules no older than 24 hours allow it.',
       'Fault tolerance: a dead fetcher’s hosts return to the frontier within about 2 minutes. Each queued URL is fetched at least once until it succeeds or is given up after 3 counted attempts, made harmless by the URL key (URLs of a host that answers nothing wait under its weekly probe), and no URL is fetched twice within its recrawl interval except on retries.',
       'Freshness: 99% of recrawls of 6-hour pages tried within 1 hour of their due time, over 28 days.',
+      'Claiming: 99.5% of minutes with no host with recrawl work waiting more than 2 minutes past its ready time, over 28 days.',
       'Links: 99% of stored pages parsed and their new links admitted within 15 minutes, over 28 days.',
       'Losing one of three Availability Zones keeps recrawls on schedule; new URLs slow down until replacement tasks start.',
     ],
@@ -309,7 +310,7 @@ export const webCrawler: Design = {
       {
         title: 'Fetch with limits, back off a host in trouble',
         narration:
-          'Each request has a 10-second connect limit, a 30-second total limit, a 10 MB cap on the body and at most 5 redirects within the host; the 30-second limit covers the whole redirect chain, and each same-host hop waits the host’s delay before it is sent. A redirect to another host is not followed but becomes a link. Recrawls send If-None-Match or If-Modified-Since. The delay after each response is the largest of 1 second, Crawl-delay and 5 times the response time, so a host that slows down gets fewer requests. A 429 or 503, a connect failure, a DNS failure (NXDOMAIN or a failed lookup), or two timeouts or 5xx in a row ends the session and backs the host off: the larger of 1 minute doubling per level and Retry-After, at most 4 hours. A URL that fails 3 times is given up and checked again in 30 days. Every failed request, a 5xx, a timeout, a 429 or 503, a connect failure or a DNS failure, raises that URL’s eligibleAt by the retry backoff, 1 hour after its first failure and 2 hours after each later one, whether or not it ends the session, and a release sets readyAt no earlier than the earliest eligibleAt, so a failing URL never keeps its host busy. It counts as one of the 3 attempts only if the host answered another URL successfully (lastSuccessAt, set by every successful commit) since that URL’s previous failure (lastFailAt). A failed request sets firstFailAt = if_not_exists(firstFailAt, now) on the host and every success removes it; once firstFailAt is more than 7 days old the host is probed once a week, which covers a new host that never answers and leaves a rarely visited healthy host alone after one failure; its URLs stay queued and come back when it answers. So a broken endpoint on a working host is given up after 3 attempts, about 3 hours; a broken last URL, or a host that hangs or answers 5xx to everything, is retried at most every 2 hours (4 hours at the backoff cap), counts at most one attempt, and drops to the weekly probe once firstFailAt is 7 days old; a rate-limited host delays the URLs that drew the 429 and counts an attempt against each when it answers other URLs; and a host that recovers sets lastSuccessAt, its backoff returns to 0 after a clean session, and its waiting URLs come due by their eligibleAt. Each failed request already ends in one commit, so the retries add no frontier writes.',
+          'Each request has a 10-second connect limit, a 30-second total limit, a 10 MB cap on the body and at most 5 redirects within the host. A same-host hop is sent inside the same request only if the host’s delay and the hop still fit in what is left of the 30 seconds; otherwise the redirect is not a failure: the URL is committed as done with its redirect status and its target goes out as a links-only job, exactly like a redirect to another host, which is never followed. Recrawls send If-None-Match or If-Modified-Since. The delay after each response is the largest of 1 second, Crawl-delay and 5 times the response time, so a host that slows down gets fewer requests. A 429 or 503, a connect failure, a DNS failure (NXDOMAIN or a failed lookup), or two timeouts or 5xx in a row ends the session and backs the host off: the larger of 1 minute doubling per level and Retry-After, at most 4 hours; a clean session returns the level to 0. Every failed request also raises that URL’s eligibleAt, by 1 hour after its first failure and 2 hours after each later one, so a failing URL never keeps its host busy. A URL’s first failure always counts as an attempt. A later failure counts only if the host answered another URL successfully (lastSuccessAt, set by every successful commit) since that URL’s previous failure (lastFailAt). After 3 counted attempts the URL is given up and checked again in 30 days. So a broken endpoint on a working host is given up in about 3 hours, while the URLs of a host that answers nothing count one attempt each and stay queued. The host’s firstFailAt is set by the first failure after a success and removed by any success; once it is more than 7 days old the host is probed once a week. Each failed request already ends in one commit, so the retries add no frontier writes.',
         tradeoff:
           'Hard limits protect the fleet from slow servers and endless pages and skip some legitimate large documents. Backoff gives a struggling site room at the cost of its freshness, and a host with no successful answer for 7 days since its first failure is probed once a week, so dead hosts cost almost nothing.',
         nodes: ['fetchers', 'web'],
@@ -400,7 +401,7 @@ export const webCrawler: Design = {
       {
         title: 'Recrawl at the rate a page changes',
         narration:
-          'A fetched URL gets a next due time from its own history: a change halves its interval, no change multiplies it by 1.5, between 6 hours and 30 days, starting at 7 days. Done URLs sit in a due index sharded 64 ways, and the sweeper moves each one whose time has come back into its host’s queue in band 0, with one transaction conditional on the dueAt it read, so a URL goes back once per due time.',
+          'A fetched URL gets a next due time from its own history: a change halves its interval, no change multiplies it by 1.5, between 6 hours and 30 days. A new page starts at the 30-day ceiling, so only observed changes earn a shorter interval. Done URLs sit in a due index sharded 64 ways, and the sweeper moves each one whose time has come back into its host’s queue in band 0, with one transaction conditional on the dueAt it read, so a URL goes back once per due time.',
         tradeoff:
           'Adaptive intervals spend fetches where content changes: 10 million pages every 6 hours cost as much as 280 million weekly ones. A page that was quiet for months and changes suddenly is noticed only at its next visit, up to 30 days later.',
         nodes: ['sweeper', 'frontier', 'fetchers'],
@@ -425,7 +426,7 @@ export const webCrawler: Design = {
         narration:
           'A fetcher task dies holding 1,100 sessions. Each host’s readyAt is already the end of its lease, so the hosts reappear in the ready index within about 2 minutes and other fetchers claim them with a new epoch; anything the dead task fetched but had not committed is fetched again. Then a zone is lost with its 7 fetcher tasks. The 14 left keep 1,100 sessions each, about 3,080 requests a second, still more than recrawls need. While recrawl hosts wait, sessions take only band-0 URLs, so class R stays on time and new URLs wait. ECS starts replacements in the other zones within minutes.',
         tradeoff:
-          'A fixed number of sessions per task keeps the load on the frontier table and on the sites the same during deploys and failures, at the price of a third less crawling until the fleet is whole again. Sizing 21 tasks for one zone’s loss would mean running half of them idle.',
+          'A fixed number of sessions per task keeps the load on the frontier table and on the sites the same during deploys and failures, at the price of a third less crawling until the fleet is whole again. Sizing 21 tasks for one zone’s loss would mean about 32 tasks, a third of them idle.',
         nodes: ['frontier', 'fetchers', 'web'],
         travel: [
           ['frontier', 'fetchers', 'host'],
@@ -476,7 +477,7 @@ export const webCrawler: Design = {
           to: 'table',
           label:
             'TransactWriteItems: Put 2 URL records band 0 IF not exists; Update host ADD queuedR 2, admitted 2 SET readyClass = R#17, readyAt = if_not_exists(readyAt, now), queuedN = if_not_exists(queuedN, 0), nextAllowedAt = if_not_exists(nextAllowedAt, 0), urlCap = if_not_exists(urlCap, 100000), delayMs = if_not_exists(delayMs, 1000) IF attribute_not_exists(admitted) OR admitted < urlCap',
-          note: 'The host update creates the host record if it is new, and if_not_exists gives it its defaults: a cap of 100,000 URLs, a delay of 1 second, both queued counts and a nextAllowedAt of 0, so the claim and release conditions on them hold for a new host; the condition lets a new host in. readyClass is set to R even if the host was in class N, because it now has recrawl-class work. The API first reads the host; if it is idle, or ready in class N with readyAt already past, the write uses SET readyAt = :now with a condition that the host is still in that state, so the host’s class-N backlog age does not count as recrawl lag. A leased host or one in backoff keeps its future readyAt. If the host is not leased (leaseUntil ≤ now) and its nextAllowedAt has passed, but its readyAt is held later, such as by a retry’s eligibleAt, the same write sets readyAt = max(nextAllowedAt, now), conditional on the readyAt read, so new work is not kept waiting behind a retry; a leased or backed-off host is untouched, and a pause or address-crowding hold that gets pulled forward is harmless, because the claim and the slot check run again, and if the read was stale the condition fails and the write falls back to the plain form. A claimer holding an older readyAt can only match a host that is free and ready, which is a valid claim.',
+          note: 'The host update creates the host record if it is new, and if_not_exists gives it its defaults: a cap of 100,000 URLs, a delay of 1 second, both queued counts and a nextAllowedAt of 0, so the claim and release conditions on them hold for a new host; the condition lets a new host in. readyClass is set to R even if the host was in class N, because it now has recrawl-class work. The API first reads the host; if it is idle, or ready in class N with readyAt already past, the write uses SET readyAt = :now with a condition that the host is still in that state, so the host’s class-N backlog age does not count as recrawl lag. A leased host or one in backoff keeps its future readyAt. A free host whose readyAt is held later by a retry is pulled forward by the same write, as the deep dive on the frontier describes.',
         },
         {
           from: 'table',
@@ -497,7 +498,7 @@ export const webCrawler: Design = {
     {
       id: 'claim',
       title: 'A fetcher leases a host within its budget and robots.txt',
-      kind: 'queue',
+      kind: 'direct',
       summary:
         'Fetcher f7 claims shop.example.com from class R, raising its lease epoch from 41 to 42, finds robots rules that are 3 hours old, reserves a slot on the host’s address and starts the first of five URLs.',
       runsOn:
@@ -602,7 +603,7 @@ export const webCrawler: Design = {
           from: 'f',
           to: 'table',
           label:
-            'TransactWriteItems: URL SET state = done, hashes, key, interval 3.5 d, dueAt REMOVE queueKey IF queueKey = :read; host SET nextAllowedAt = 12:00:03.0, lastSuccessAt = now REMOVE firstFailAt ADD queuedR −1, recentFetched 1 IF leaseEpoch = 42',
+            'TransactWriteItems: URL SET state = done, hashes, key, interval 15 d, dueAt REMOVE queueKey IF queueKey = :read; host SET nextAllowedAt = 12:00:03.0, lastSuccessAt = now REMOVE firstFailAt ADD queuedR −1, recentFetched 1 IF leaseEpoch = 42',
           note: 'With a client token, so a retry after a timeout returns the first result. If another fetcher now holds the host, the epoch condition fails and f7 drops the result and stops the session; its object and job stay, and the repeat costs a parse.',
         },
         {
@@ -720,7 +721,7 @@ export const webCrawler: Design = {
           from: 'f',
           to: 'table',
           label:
-            'TransactWriteItems: URL SET state = duplicate, duplicateOf = a41e…, dueAt = +7 d REMOVE queueKey IF queueKey = :read; host SET nextAllowedAt = end + delay + 1 s, lastSuccessAt = now REMOVE firstFailAt ADD queuedN −1, recentFetched 1, recentDup 1 IF leaseEpoch = 9',
+            'TransactWriteItems: URL SET state = duplicate, duplicateOf = a41e…, dueAt = +30 d REMOVE queueKey IF queueKey = :read; host SET nextAllowedAt = end + delay + 1 s, lastSuccessAt = now REMOVE firstFailAt ADD queuedN −1, recentFetched 1, recentDup 1 IF leaseEpoch = 9',
           note: 'No object, no parse job. The duplicate is still recrawled, in case it diverges. If more than half of a host’s recent fetches are duplicates, the host is treated as a trap, as the trap flow shows.',
         },
       ],
@@ -762,7 +763,7 @@ export const webCrawler: Design = {
           from: 'web',
           to: 'f',
           label: '503 Retry-After: 600',
-          note: 'A 429 is treated the same. /c gets eligibleAt raised by 1 hour and lastFailAt set, so the next session starts with other URLs; because other URLs of this host succeeded since /c last failed, this failure counts as one of its 3 attempts. Had the host answered nothing since, it would not count.',
+          note: 'A 429 is treated the same. /c gets eligibleAt raised by 1 hour and lastFailAt set, so the next session starts with other URLs; it is /c’s first failure, so it counts as one of its 3 attempts; a later failure would count only if the host had answered another URL since this one.',
           style: 'reply',
         },
         {
@@ -881,8 +882,8 @@ export const webCrawler: Design = {
           from: 'f',
           to: 'table',
           label:
-            'release: recentFetched 1,000, recentDup 870 → SET urlCap = admitted, recentFetched = 0, recentDup = 0 IF leaseEpoch = 31 AND recentFetched = 1000',
-          note: 'More than half near-duplicate over 1,000 fetches. Freezing the cap stops new URLs; the ones already queued are still fetched and recrawled, at politeness rates, and an operator can raise the cap after a look.',
+            'release: recentFetched 1,000, recentDup 870 → SET urlCap = admitted, recentFetched = 0, recentDup = 0 IF leaseEpoch = 31 AND recentFetched = :read',
+          note: 'The release checks the rule once the count it read is 1,000 or more, since commits add to it one at a time; here it read exactly 1,000. More than half are near-duplicates. Freezing the cap stops new URLs; the ones already queued are still fetched and recrawled, at politeness rates, and an operator can raise the cap after a look.',
         },
         {
           from: 'f',
@@ -920,7 +921,7 @@ export const webCrawler: Design = {
           to: 'table',
           label:
             'TransactWriteItems: URL SET state = queued, queueKey = Q#0#18:00#5e1a… SET requeuedDueAt = 18:00 REMOVE dueAt IF dueAt = 18:00; host ADD queuedR 1 SET readyClass = R#88, readyAt = if_not_exists(readyAt, now)',
-          note: 'Only one write can remove a given dueAt, so the URL goes back once per due time. The sweeper first reads the host record, eventually consistent: if the host is idle, or ready in class N with readyAt already past, it writes SET readyAt = :now instead, conditional on attribute_not_exists(readyClass) OR (begins_with(readyClass, N) AND readyAt ≤ :now), so the age of a class-N backlog never shows as recrawl lag; a leased host or one in backoff has a future readyAt and keeps it. If that read was stale, the condition fails and the sweeper retries with the other form. Each transaction carries a client token, like the fetcher’s commit, so a retry after a timeout returns the first result. The new readyAt is later than any value a claimer read, so a claim based on the old one fails its condition and rereads. If the host is not leased (leaseUntil ≤ now) and its nextAllowedAt has passed, but its readyAt is held later, such as by a retry’s eligibleAt, the same write sets readyAt = max(nextAllowedAt, now), conditional on the readyAt read, so new work is not kept waiting behind a retry; a leased or backed-off host is untouched, and a pause or address-crowding hold that gets pulled forward is harmless, because the claim and the slot check run again, and if the read was stale the condition fails and the write falls back to the plain form. A claimer holding an older readyAt can only match a host that is free and ready, which is a valid claim. The interval is 6 hours, so FastDue + 1. The sweeper moves at most 4,000 URLs a second, so a backlog cannot swamp the table.',
+          note: 'Only one write can remove a given dueAt, so the URL goes back once per due time. The sweeper first reads the host record, eventually consistent: if the host is idle, or ready in class N with readyAt already past, it writes SET readyAt = :now instead, conditional on attribute_not_exists(readyClass) OR (begins_with(readyClass, N) AND readyAt ≤ :now), so the age of a class-N backlog never shows as recrawl lag; a leased host or one in backoff has a future readyAt and keeps it. If that read was stale, the condition fails and the sweeper retries with the other form. Each transaction carries a client token, like the fetcher’s commit, so a retry after a timeout returns the first result. The new readyAt is later than any value a claimer read, so a claim based on the old one fails its condition and rereads. A free host whose readyAt is held later by a retry is pulled forward by the same write, as the deep dive on the frontier describes. The interval is 6 hours, so FastDue + 1. The sweeper moves at most 4,000 URLs a second, so a backlog cannot swamp the table.',
         },
         {
           from: 'f',
@@ -987,7 +988,7 @@ export const webCrawler: Design = {
         },
       ],
       choice:
-        'A queue index per host and a ready index in two classes. Each queued URL has queueKey Q#band#eligibleAt#urlHash, read with strongly consistent queries in band order: band 0 for recrawls and seeds, then bands 1 to 3 for new URLs by depth (up to 3 hops, up to 8, deeper). A host is in class R while queuedR > 0, else class N, with 128 shards each, and fetchers claim from R first. When recrawl work moves a ready class-N host into class R, its readyAt is reset to now with a write conditional on the state read, so the class-R lag measures recrawl work only. The scarce resource is each host’s budget, not the fleet, so the bands spend a host’s budget on its most useful URLs. The host’s counts change in the same transaction as each URL, so a release that removes a host from the index can check that nothing was queued meanwhile. While recrawl hosts wait and sessions take band 0 only, a class-R host whose band-0 URLs all wait for a retry is released with readyAt at the later of nextAllowedAt and the earliest band-0 eligibleAt, so it does not sit in the index as a waiting recrawl host. A release whose remaining URLs all wait for a retry sets readyAt to the later of nextAllowedAt and the earliest eligibleAt among them, read from the queue index. A new link on an idle host sets readyAt to now; if the host’s delay or backoff has not passed, the first claim attempt fails and moves readyAt to nextAllowedAt instead. New work from the sweeper, seeds or links on a host that is not leased and whose nextAllowedAt has passed, but whose readyAt is held later by a retry, pulls readyAt back to max(nextAllowedAt, now) with a write conditional on the readyAt read.',
+        'A queue index per host and a ready index in two classes. Each queued URL has queueKey Q#band#eligibleAt#urlHash, read with strongly consistent queries in band order: band 0 for recrawls and seeds, then bands 1 to 3 for new URLs by depth (up to 3 hops, up to 8, deeper). A host is in class R while queuedR > 0, else class N, with 128 shards each, and fetchers claim from R first. When recrawl work moves a ready class-N host into class R, its readyAt is reset to now with a write conditional on the state read, so the class-R lag measures recrawl work only. The scarce resource is each host’s budget, not the fleet, so the bands spend a host’s budget on its most useful URLs. The host’s counts change in the same transaction as each URL, so a release that removes a host from the index can check that nothing was queued meanwhile. While recrawl hosts wait and sessions take band 0 only, a class-R host whose band-0 URLs all wait for a retry is released with readyAt at the later of nextAllowedAt and the earliest band-0 eligibleAt, so it does not sit in the index as a waiting recrawl host. A release whose remaining URLs all wait for a retry sets readyAt to the later of nextAllowedAt and the earliest eligibleAt among them, read from the queue index. A new link on an idle host sets readyAt to now; if the host’s delay or backoff has not passed, the first claim attempt fails and moves readyAt to nextAllowedAt instead. New work from the sweeper, seeds or links on a host that is not leased and whose nextAllowedAt has passed, but whose readyAt is held later by a retry, pulls readyAt back to max(nextAllowedAt, now) with a write conditional on the readyAt read, so new work is not kept waiting behind a retry. A leased or backed-off host is untouched, and a pause or address-crowding hold that gets pulled forward is harmless, because the claim and the slot check run again; if the read was stale, the condition fails and the write falls back to the plain form. A claimer holding an older readyAt can only match a host that is free and ready, which is a valid claim.',
     },
     {
       question: 'How do we know a URL was already seen?',
@@ -1114,7 +1115,7 @@ export const webCrawler: Design = {
         },
       ],
       choice:
-        'An adaptive interval per URL: start at 7 days, halve it on a change and multiply it by 1.5 when unchanged, between 6 hours and 30 days. Today that gives 10 million pages at 6 hours, 280 million near a week and 3.71 billion at 30 days, about 2,360 recrawls a second. The due index is sparse, holding only URLs waiting for a recrawl, sharded 64 ways by urlHash, and one sweeper task moves due URLs back into their host’s queue with a transaction conditional on the dueAt it read.',
+        'An adaptive interval per URL: start at the 30-day ceiling, halve it on a change and multiply it by 1.5 when unchanged, between 6 hours and 30 days. Starting short would send every new page, about 1,558 a second, back within days and leave nothing for new URLs. Today that gives 10 million pages at 6 hours, 280 million near a week and 3.71 billion at 30 days, about 2,360 recrawls a second. The due index is sparse, holding only URLs waiting for a recrawl, sharded 64 ways by urlHash, and one sweeper task moves due URLs back into their host’s queue with a transaction conditional on the dueAt it read.',
     },
     {
       question: 'How are raw pages and their metadata stored?',
@@ -1205,7 +1206,7 @@ export const webCrawler: Design = {
       {
         property: 'Fetch at least once',
         promise:
-          'A queued URL stays queued until a commit under the current epoch moves it, so it is fetched at least once until it succeeds, is disallowed, or is given up after 3 failed attempts, made harmless by the URL key and the epoch. Every failed request pushes that URL back by the retry backoff, so it cannot keep its host busy, and counts as an attempt only when the host answered another URL successfully since that URL’s previous failure; a broken endpoint on a working host is given up after 3, while the URLs of a host with no successful answer for 7 days since its first failure wait under its weekly probe. A dead fetcher’s hosts return within about 2 minutes. A URL is fetched again within its recrawl interval only after a failed attempt or a lost lease.',
+          'A queued URL stays queued until a commit under the current epoch moves it, so it is fetched at least once until it succeeds, is disallowed, or is given up after 3 failed attempts, made harmless by the URL key and the epoch. Every failed request pushes that URL back by the retry backoff, so it cannot keep its host busy. A URL’s first failure always counts as an attempt, and a later one only when the host answered another URL successfully since that URL’s previous failure; a broken endpoint on a working host is given up after 3, while the URLs of a host with no successful answer for 7 days since its first failure wait under its weekly probe. A dead fetcher’s hosts return within about 2 minutes. A URL is fetched again within its recrawl interval only after a failed attempt or a lost lease.',
       },
       {
         property: 'Admission',
@@ -1215,7 +1216,7 @@ export const webCrawler: Design = {
       {
         property: 'Content',
         promise:
-          'A body whose SHA-256 belongs to another URL with a stored object is not stored or parsed. Every committed page was named in a parse job before its commit, so it is parsed at least once, made harmless by the URL key.',
+          'A body whose SHA-256 belongs to another URL with a stored object is not stored or parsed. Every committed page was named in a parse job before its commit, so it is parsed at least once, made harmless by the URL key, provided a job that reaches the dead-letter queue is redriven within 14 days of its first enqueue.',
       },
       {
         property: 'Traps',
@@ -1250,10 +1251,10 @@ export const webCrawler: Design = {
       'Politeness when pause and clock difference exceed the 5-second margin. A pause over 4 seconds can shorten the delay after a crash; an overlap with the next fetcher needs pause plus clock difference above 5 seconds plus the delay.',
       'An address budget for hosts on the list of large shared networks.',
       'Detecting near duplicates across different URLs. Only pages fetched in the same session are compared.',
-      'That the stored copy shows every edit: a change of 3 bits or fewer of simhash counts as unchanged and is not stored.',
+      'That the stored copy shows every edit: a change of 3 bits or fewer of simhash counts as unchanged and is neither stored nor parsed, so a link added in such an edit is found only after a larger change.',
       'That a duplicate’s owner still has that content. The content record names the first URL seen with the bytes, even after that URL changes.',
       'That a dropped link is ever seen again. Links over a host’s cap are not added to the filter and come back only through a new sighting.',
-      'Fetching URLs on a host whose firstFailAt is more than 7 days old. A failure counts as an attempt only if the host answered another URL since, so while it answers nothing each URL counts at most one attempt; they stay queued, retried at most every 2 hours (4 hours at the backoff cap) until firstFailAt is 7 days old, then the host is probed once a week, and they are not given up one by one.',
+      'Fetching URLs on a host whose firstFailAt is more than 7 days old. After a URL’s first failure, a later one counts as an attempt only if the host answered another URL since, so while it answers nothing each URL counts at most one attempt; they stay queued, retried at most every 2 hours (4 hours at the backoff cap) until firstFailAt is 7 days old, then the host is probed once a week, and they are not given up one by one.',
       'Keeping a URL that drew a 429 on three tries in a row while other URLs of its host succeeded: it is given up and checked again in 30 days.',
       'A single fetch and a single parse per due time: a crash or a lost lease repeats both.',
       'Noticing a change on a quiet page before its next visit, up to 30 days.',
@@ -1370,7 +1371,7 @@ export const webCrawler: Design = {
   ],
   capacity: {
     assumptions: [
-      '50 million hosts and 4 billion stored pages: 10 million on the 6-hour interval, 280 million near a week, 3.71 billion at 30 days. About 6 billion URL records with the queued new ones.',
+      '50 million hosts and 4 billion stored pages: 10 million on the 6-hour interval, 280 million near a week, 3.71 billion at 30 days, where every new page starts. About 6 billion URL records, about 2 billion of them queued new ones. A snapshot of today: the corpus grows by about 135 million pages a day.',
       'The fleet fetches 4,000 pages a second; recrawls take what they need and new URLs the rest.',
       'Outcomes: recrawls 60% unchanged (half of those answered 304), 35% changed, 5% failed; new URLs 85% new content, 10% exact duplicates, 5% failed.',
       'Pages: 50 KB on the wire on average over all fetches, 25 KB compressed when stored, 40 links each after in-page deduplication and the bounds, about 2.25% of them new.',
@@ -1387,6 +1388,11 @@ export const webCrawler: Design = {
         label: 'Page fetches',
         value: '4,000 a second, about 10.4 billion per 30 days',
         math: '4,000 × 86,400 = 345.6M a day; × 30 ≈ 10.4B. New URLs: 4,000 − 2,360 = 1,640/s.',
+      },
+      {
+        label: 'Recrawl growth',
+        value: 'about 52 more recrawls a second for each day of crawling',
+        math: 'New URLs committed as done or duplicate: 1,394 + 164 = 1,558/s × 86,400 ≈ 134.6M a day, all starting at 30 days; ÷ 30 ≈ 4.5M recrawls a day, ÷ 86,400 ≈ 52/s once they come due. At that pace the 1,640/s left for new URLs is used up in about 32 days (1,640 ÷ 52), so to keep it the fleet grows by about 1,560 fetches a second a month, about 39% of 4,000, or the 30-day ceiling is raised.',
       },
       {
         label: 'Requests to the web',
@@ -1439,6 +1445,11 @@ export const webCrawler: Design = {
         math: 'Counting each transactional item write twice, and as a margin the local index writes inside a transaction too, since they use the table’s capacity. Commits 4,000 × (URL 2 + host 2 + queue index 2) = 24,000; sweeps 2,360 × 6 ≈ 14,160; admissions 1,000 transactions a second of 2 URLs each, 4 for the URLs + 2 for the host + 4 for the queue index = 10 each, 10,000; address slots 4,580; claims 1,000 plus about 200 that lose the race, 1,200, and releases 1,000 on host records; robots records of about 2 KB, 580 × 2 = 1,160; renewals, about one for every second session of about 23 s, 500. Total ≈ 56,600, ÷ 4,000 ≈ 14.',
       },
       {
+        label: 'Frontier table size',
+        value: 'about 5 TB today, about 120 GB more each day',
+        math: '6B URL records × 600 bytes = 3.6 TB; the queue index copies the roughly 2B queued ones, 1.2 TB; 50M robots records × 2 KB = 100 GB; 50M host records × 400 bytes = 20 GB: the due index, about 4B entries of about 100 bytes, 0.4 TB; the ready index holds only keys: about 5.3 TB. Admissions: 2,000/s × 600 bytes × 86,400 ≈ 104 GB a day, plus the queue index copy of the 360/s that join the backlog, about 19 GB: about 120 GB a day, about 45 TB a year. Content table: 4B rows of about 150 bytes, 0.6 TB, growing by 2,220 rows a second, about 29 GB a day.',
+      },
+      {
         label: 'Index writes',
         value: 'ready index about 6,600 a second, due index about 6,200',
         math: 'Ready: claims and releases each move readyAt, 2 writes each: 4,000; about 40% of admissions and half of sweeps find the host idle and add it: 400 and 1,180; renewals 500 × 2 = 1,000. Due: done commits set dueAt, 3,800; sweeps remove it, 2,360. Global index writes are counted once; the documented double cost of a transaction is for the items it writes.',
@@ -1466,7 +1477,7 @@ export const webCrawler: Design = {
       {
         label: 'Worst catch-up',
         value: 'about 75,000 table writes a second',
-        math: 'Parsers at their cap admit about 1.9 × the normal 10,000 = 18,800; the sweeper at 4,000/s adds 1,640 × 6 ≈ 9,840. 56,600 + 8,800 + 9,840 ≈ 75,200, under the 80,000 warmed.',
+        math: 'Parsers at their cap admit about 1.9 × the normal 10,000 = 18,800; the sweeper at 4,000/s adds 1,640 × 6 ≈ 9,840. 56,600 + 8,800 + 9,840 ≈ 75,200, under the 80,000 warmed. A fetcher deploy at the same time would add 5 tasks to 21, about 24% of the writes that follow sessions (24,000 + 4,580 + 1,200 + 1,000 + 1,160 + 500 = 32,440; × 5 ÷ 21 ≈ 7,700), about 82,900 in all: above the warmed 80,000, though under the 100,000 quota, so fetcher deploys are held while a catch-up runs.',
       },
       {
         label: 'Error budgets over 28 days',
@@ -1477,9 +1488,10 @@ export const webCrawler: Design = {
     implications: [
       'The sites’ budgets bind before the hardware: a host gets one request at a time, so the fleet is sized in sessions, and priority is about how a host’s budget is spent.',
       'The frontier table is the heaviest component, at 14 writes per page: its per-table quota is raised from the default 40,000 to 100,000 write units a second and it is warmed to 80,000; the ready index is warmed to 15,000 and the due index to 20,000.',
-      'Recrawls need 2,360 of the 4,000 fetches a second, and each new page adds recrawl work, so the fleet must grow with the corpus or new URLs get less of it.',
+      'Recrawls need 2,360 of the 4,000 fetches a second today, and each day of crawling adds about 52 a second, so the fleet must grow with the corpus, about 39% a month at today’s rate, or new URLs get less of it.',
+      'The frontier table grows by about 45 TB a year and is never pruned here: removing given-up and gone URLs is out of scope, like page retention.',
       'A host’s records and its queue index share one partition, under 1,000 writes a second and 10 GB: the 5 million URL ceiling keeps a host at about 3 GB of records plus its queued ones.',
-      'Fetchers: 21 tasks, 7 per zone, minimum healthy 100% and maximum 125%, so a deploy starts 5 new tasks, briefly about 24% more sessions, inside the warm throughput. A stopping task stops claiming, finishes its requests and releases its hosts within its 60-second stop timeout; a fetcher loads no state, so a new one is ready at once. The sweeper deploys at most 100% and at least 0%, a gap of a couple of minutes.',
+      'Fetchers: 21 tasks, 7 per zone, minimum healthy 100% and maximum 125%, so a deploy starts 5 new tasks, briefly about 24% more sessions, inside the warm throughput outside a catch-up. A stopping task stops claiming, finishes its requests and releases its hosts within its 60-second stop timeout; a fetcher loads no state, so a new one is ready at once. The sweeper deploys at most 100% and at least 0%, a gap of a couple of minutes.',
     ],
   },
   infrastructure: {
@@ -1557,14 +1569,14 @@ export const webCrawler: Design = {
       },
       {
         part: 'Recrawl sweeper',
-        service: 'Amazon ECS on AWS Fargate, one task of 1 vCPU, maximum 100%, minimum healthy 0%',
-        why: 'Reads the 64 due shards in turn and moves due URLs back at up to 4,000 a second. A duplicate attempt would fail its condition anyway; one task keeps the rate cap one number.',
+        service: 'Amazon ECS on AWS Fargate, one task of 4 vCPU, maximum 100%, minimum healthy 0%',
+        why: 'Reads the 64 due shards in turn and moves due URLs back at up to 4,000 a second. A duplicate attempt would fail its condition anyway; one task keeps the rate cap one number. At the cap it makes about 8,000 table calls a second, a host read and a transaction per URL; 4 vCPU for that is a planning figure to confirm with a load test.',
         watch: 'ECS RunningTaskCount. Custom: Requeued and FastDue.',
       },
       {
         part: 'Queue-lag probe',
         service:
-          'AWS Lambda run every minute by Amazon EventBridge Scheduler, timestamping each point with its scheduled minute rather than the time it ran',
+          'AWS Lambda in the VPC, run every minute by Amazon EventBridge Scheduler, timestamping each point with its scheduled minute rather than the time it ran',
         why: 'Every minute it reads the oldest entry of each class-R ready shard, whose readyAt restarts when a host moves into class R, and of each due shard, numbers that no fetcher or sweeper publishes about itself; once an hour it also runs BF.INFO on the 1,024 filter keys.',
         watch:
           'Custom: OldestRecrawlReadyLag and OldestDueLag, each the maximum over shards, and FilterFillPct hourly, the fullest key, all with no dimensions.',
@@ -1600,7 +1612,7 @@ export const webCrawler: Design = {
       'A Lambda SQS event source mapping’s maximum concurrency is between 2 and 1,000 and should not exceed the function’s reserved concurrency; it scales up by up to 300 concurrent invocations a minute. The account’s default concurrency is 1,000.',
       'ElastiCache supports Bloom filters from Valkey 8.1; one Bloom object is limited to 128 MB. Replication is asynchronous, metrics are per node, nodes with 4 or more vCPUs are watched by EngineCPUUtilization, and failover events come through SNS. A non-scaling Bloom filter rejects new items once it reaches its capacity; BF.INFO reports its capacity and the number of items inserted.',
       'EventBridge Scheduler runs a schedule with a precision of one minute.',
-      'ECS maximumPercent counts running, pending and stopping tasks, and minimumHealthyPercent rounds up.',
+      'ECS maximumPercent caps a service’s running and pending tasks during a deployment, rounded down, and minimumHealthyPercent rounds up.',
       'A CloudWatch alarm reads more data points than its evaluation periods, the evaluation range, so a delay caused by missing data is written here as a few minutes, or a few hours for the hourly filter fill; alarms on AWS/DynamoDB metrics read FILL(metric, 0) through metric math, since throttle metrics have points only in minutes with a throttle.',
     ],
   },
@@ -1709,7 +1721,7 @@ export const webCrawler: Design = {
     mvp: 'One table keyed by host with its queue index and ready index, the host lease with its epoch, robots records, a fixed delay, S3 for raw pages, the parse queue, a Bloom filter in front of the conditional put, and the sweeper. Present from day one because they are hard to add once billions of records exist: the host as the key, urlHash from one normalization library, the lease epoch in every write and in object keys. Left out at first: address budgets, the adaptive delay, the two ready classes (one class is enough until a backlog of new URLs builds up), simhash, the duplicate-rate trap rule and the probe.',
     atScale: [
       'At 10x, 46,000 requests a second: the frontier table would take about 560,000 writes a second. Commits move to one transaction per session instead of per URL, and host queues move into frontier servers that own hosts by hash, with DynamoDB kept as the durable record of URL state.',
-      'At 10x, the corpus grows by about 1.4 billion pages a day of new URLs, and recrawls grow with it: the fleet and the 30-day tier have to be planned together, or new URLs get a shrinking share.',
+      'At 10x, the corpus grows by about 1.4 billion pages a day of new URLs, and recrawls grow with it: the fleet and the 30-day ceiling have to be planned together, or new URLs get a shrinking share.',
       'At 10x, a year of admissions at 20,000 a second is about 630 billion URLs, a filter of about 760 GB on about 55 shards, and raw storage reaches about 1.4 PB per 30 days, so the retention job becomes part of the design.',
       'At 100x, fetchers run in several Regions near the hosts they crawl, each owning a set of hosts, and parsing follows the pages.',
     ],
