@@ -6,7 +6,7 @@ export const datingMatches: Design = {
   summary:
     'Show each user a stack of nearby profiles that fit both people’s preferences: build the stacks in the background with a two-sided geo query, drop already seen profiles with a Bloom filter per user and check every card against the swipes table before it is served, record each swipe with one conditional write keyed by swiper and target, and detect a mutual like with one transaction on an item keyed by the ordered pair, so a match exists once in effect and both people are notified at least once.',
   difficulty: 'Medium',
-  minutes: 14,
+  minutes: 16,
   requirements: {
     functional: [
       'Create and edit a profile: photos, age, gender, a coarse location, and preferences for age range, gender and maximum distance.',
@@ -100,7 +100,7 @@ export const datingMatches: Design = {
       method: 'GET',
       path: '/matches',
       description:
-        'The user’s match entries, newest first, with the cards of the 25 newest. Cards of deleted accounts are left out.',
+        'The user’s match entries, newest first, with the cards of the 25 newest: one strongly consistent Query reads all of the user’s entries, about 150 bytes each, and the API sorts them by matchedAt. Cards of deleted accounts are left out.',
     },
     {
       method: 'DELETE',
@@ -118,7 +118,7 @@ export const datingMatches: Design = {
       method: 'DELETE',
       path: '/account',
       description:
-        'Marks the profile deleted with one conditional write and answers 202; the purge removes the rest within 15 minutes. Repeating it answers 202 again.',
+        'Marks the profile deleted with one conditional write and answers 202; the purge removes the rest, normally within a minute and within 15 minutes unless it fails repeatedly on that account. Repeating it answers 202 again.',
     },
     {
       method: 'push',
@@ -269,7 +269,7 @@ export const datingMatches: Design = {
       {
         title: 'Build stacks in the background',
         narration:
-          'Now the search becomes a stack builder that the API asks for a refill on a queue. The builder reads the user’s profile, then queries the index for active profiles near the user’s cell whose age and gender fit the user’s preferences and whose own preferences include the user’s age and gender: first within 5 km, then 25 km, then the user’s maximum distance, stopping at 500 hits. It drops anyone whose own maximum distance is shorter than the distance between them, orders the rest by recent activity and distance with a random tie-break for the day, and writes up to 200 ids to the stack cache. About 800 builds a second at peak, 1.5 queries each.',
+          'Now the search becomes a stack builder that the API asks for a refill on a queue. The builder reads the user’s profile, then queries the index for active profiles near the user’s cell whose age and gender fit the user’s preferences and whose own preferences include the user’s age and gender: first within 5 km, then 25 km, then the user’s maximum distance. Each query returns 500 hits ordered by a random score seeded by the request id, so every build draws a different slice of the ring and not the same nearest people again. The builder drops anyone whose own maximum distance is shorter than the distance between them, stops at the first ring that leaves 200 candidates after its drops, orders them by recent activity and distance with a random tie-break for the day, and writes up to 200 ids to the stack cache. About 800 builds a second at peak, 1.5 queries each.',
         tradeoff:
           'One build per 160 swipes plus a daily refresh, at 1.5 queries each, instead of one query per swipe takes the index from 50,000 queries a second to about 1,200. The cost is a stack that can be hours old, so a profile can change after it was placed; the page check below keeps that from showing a wrong card. The builders run behind a queue with at most 200 in flight, which is also the most queries the index can ever see at once.',
         nodes: ['api', 'builder', 'profiles', 'index', 'cache'],
@@ -295,7 +295,7 @@ export const datingMatches: Design = {
       {
         title: 'Drop profiles already seen',
         narration:
-          'Before writing the stack, the builder reads the user’s seen filter from the stack cache, a Bloom filter over every profile id they have swiped on, blocked or been blocked by, and drops every candidate it reports as seen. The filter holds 9.6 bits per id at capacity with 7 positions per id; when it is missing or full, the builder rebuilds it at twice the count, as the refill flow shows.',
+          'Before writing the stack, the builder reads the user’s seen filter from the stack cache, a Bloom filter over every profile id they have swiped on, blocked or been blocked by, and drops every candidate it reports as seen. The filter holds 9.6 bits per id at capacity with 7 positions per id; when it is missing or full, the builder rebuilds it at twice the count, as the refill flow shows. A ring that leaves fewer than 200 candidates after this drop sends the builder to the next ring, and a user is marked exhausted for an hour only when the widest ring’s sample leaves fewer than 20.',
         tradeoff:
           'An exact set of ids in memory would take 8 bytes per id, about 16 KB for an average user against 4.8 KB for the filter, and 480 GB rather than 144 GB over the 30 million users who hold one. The filter’s cost is false positives: between about 0.03% of unseen profiles when it is half full and 1% when it is full are hidden until the next rebuild changes the filter, possibly someone who liked the user. It is an optimization only: losing a bit puts a swiped profile back into a stack, and the page check drops it there.',
         nodes: ['builder', 'cache'],
@@ -369,7 +369,7 @@ export const datingMatches: Design = {
         narration:
           'When 40 or fewer cards are left, the API sets a refill flag for the user that lasts 60 seconds and, only if it set it, queues a refill, so a user asks at most once a minute; a user with nobody new nearby is not rebuilt for an hour unless they move or change preferences. Then a stack cache shard is replaced empty: about 19,000 of the 150,000 people swiping at that moment need a build within a minute. Their filters are gone too, so each of those builds rebuilds one and takes about 250 ms instead of 200. The builders reach their cap of 200: 160 slots carry the normal 800 builds a second and 40 clear about 160 rebuilding builds a second, so the backlog peaks near 9,400 after a minute and is cleared about 2 minutes after the loss.',
         tradeoff:
-          'Asking at 40 cards left gives about 2 minutes of swiping before anyone could wait, at the cost of some cards built and never shown. The cap on builders turns any storm into waiting rather than load: the index never sees more than 200 queries in flight, 1,000 shard searches, which wait in its serving nodes’ search queues rather than being rejected, and the people behind the backlog see a short loader instead of errors.',
+          'Asking at 40 cards left gives about 2 minutes of swiping before anyone could wait, at the cost of some cards built and never shown. The cap on builders turns any storm into waiting rather than load: the index never sees more than 200 queries in flight, 1,000 shard searches, which wait in its serving nodes’ search queues rather than being rejected, and the people behind the backlog see a loader for up to about a minute instead of errors.',
         nodes: ['api', 'builder', 'index', 'cache'],
         travel: [
           ['api', 'builder', 'more'],
@@ -445,7 +445,7 @@ export const datingMatches: Design = {
       {
         title: 'Block, unmatch or delete',
         narration:
-          'Ana blocks Ben. One transaction marks the swipe item in both directions, Ana to Ben as a block and Ben to Ana as blocked, ends their pair and deletes both match entries, so from its commit every page check drops each of them for the other, any pending notification finds no entry, and a later swipe by Ben on Ana changes nothing. An unmatch is the same transaction without the swipe items. A deleted account is marked deleted, so pages and match lists drop it at once; the profiles stream removes its document from the index and starts a purge (the purge worker, not drawn) that ends every pair the person liked, removes their like from it, and deletes their match entries, swipes and photos within 15 minutes.',
+          'Ana blocks Ben. One transaction marks the swipe item in both directions, Ana to Ben as a block and Ben to Ana as blocked, ends their pair and deletes both match entries, so from its commit every page check drops each of them for the other, any pending notification finds no entry, and a later swipe by Ben on Ana changes nothing. An unmatch is the same transaction without the swipe items. A deleted account is marked deleted, so pages and match lists drop it at once; the profiles stream removes its document from the index and starts a purge (the purge worker, not drawn) that ends every pair the person liked, removes their like from it, and deletes their match entries, swipes and photos, normally within a minute and within 15 minutes unless it fails repeatedly on that account.',
         tradeoff:
           'Removing a person from every stack that holds them would mean finding those stacks, and nothing indexes stacks by candidate. Checking each card at serve time makes a block or delete take effect without touching any stack, at no extra read. The cost is cards already on a device: up to 23 cards fetched ahead can still show once there, and a swipe on them is absorbed silently.',
         nodes: ['user', 'api', 'swipes', 'profiles', 'index'],
@@ -600,7 +600,7 @@ export const datingMatches: Design = {
           from: 'api',
           to: 'cache',
           label: 'EVAL addSeen seen:{u17} h1 h2, 20 ms limit',
-          note: 'Sets 7 bits derived from two hashes of c55 at the filter’s current size, adds 1 to its count and renews its 48 hours. Best effort: if it fails, the page check still drops c55.',
+          note: 'Sets 7 bits derived from two hashes of c55 at the filter’s current size, adds 1 to its count and renews its 48 hours. It does nothing when the filter is missing, so the next build rebuilds it from the swipes table and never trusts a filter with one entry. Best effort: if it fails, the page check still drops c55.',
           style: 'async',
         },
         {
@@ -741,20 +741,20 @@ export const datingMatches: Design = {
           from: 'builder',
           to: 'index',
           label:
-            'search: geo_distance 5 km; gender m, age 27-36; their minAge ≤ 29 ≤ maxAge, wants w; active in 30 days; size 500',
-          note: 'Only 210 hits within 5 km, so a second query within 25 km follows and fills 500. One query in flight per builder, so at most 200 at once across the fleet.',
+            'search: geo_distance 5 km; gender m, age 27-36; their minAge ≤ 29 ≤ maxAge, wants w; active in 30 days; random_score seed r-77; size 500',
+          note: 'Only 210 people fit within 5 km and 150 of them survive the builder’s drops, under 200, so a second query within 25 km follows and returns a random 500 of the thousands who fit there. One query in flight per builder, so at most 200 at once across the fleet.',
         },
         {
           from: 'builder',
           to: 'builder',
           label: 'drop if their max distance < distance, or filter says seen; rank; keep 200',
-          note: 'The filter drops 140 of 500. The rest are ordered by activity bucket, then distance, with a tie-break seeded by user and day.',
+          note: 'The filter drops 140 of the 500. The rest are ordered by activity bucket, then distance, with a tie-break seeded by user and day.',
         },
         {
           from: 'builder',
           to: 'cache',
           label: 'EVAL setStack stack:{u17} ids, version 41, startedAt, r-77',
-          note: 'Writes only if (version, startedAt) is newer than the stack’s, so an older build that finishes late cannot overwrite a newer one. The same script sets answered:{u17}:r-77 with NX and a 10-minute expiry, and only a write that creates that marker counts toward RefillsOnTime, so a repeated delivery of r-77 is counted once. It writes nothing when deleted:{u17} exists, the marker a purge sets before it deletes the user’s keys, so a build that started before a delete cannot leave a stack behind.',
+          note: 'Writes only if (version, startedAt) is newer than the stack’s, so an older build that finishes late cannot overwrite a newer one. The same script sets answered:{u17}:r-77 with NX and a 10-minute expiry, and only a write that creates that marker counts toward RefillsOnTime, so a repeated delivery of r-77 is counted once. It writes nothing when deleted:{u17} exists, the marker a purge sets before it deletes the user’s keys, so a build that started before a delete cannot leave a stack behind, short of a failover losing the marker, and then the stack expires within 48 hours.',
         },
       ],
     },
@@ -809,7 +809,7 @@ export const datingMatches: Design = {
         {
           from: 'api',
           to: 'refill',
-          label: 'SET refill:{u17}:42 NX EX 60; SendMessage {u17, version 42}',
+          label: 'SET refill:{u17}:42 1 NX EX 60; SendMessage {u17, version 42}',
           note: 'A new version gets its own flag, so a refill asked for under 41 a moment ago does not hold this one back. Every old card fails the distance check, so the page is empty.',
           style: 'async',
         },
@@ -867,7 +867,8 @@ export const datingMatches: Design = {
     },
     {
       id: 'delete',
-      title: 'An account delete removes the person everywhere within 15 minutes',
+      title:
+        'An account delete hides the person at once and purges their data, normally within a minute',
       kind: 'queue',
       summary:
         'Carl deletes his account. He is hidden from every page and match list from the commit, his index document is gone in about a second, and a purge ends every pair he liked and removes his match entries, swipes and photos.',
@@ -1006,8 +1007,8 @@ export const datingMatches: Design = {
         },
         {
           name: 'A search engine with a geo point and filters on both sides’ fields',
-          pros: 'One query applies distance, the user’s preferences on the candidate and the candidate’s preferences on the user, and returns the top few hundred.',
-          cons: 'A cluster to run and keep in sync, and a sort by distance over a dense city is the expensive part.',
+          pros: 'One query applies distance, the user’s preferences on the candidate and the candidate’s preferences on the user, and returns a few hundred.',
+          cons: 'A cluster to run and keep in sync, and scoring every profile that fits in a dense city’s ring is the expensive part.',
         },
         {
           name: 'A precomputed list of compatible people per user',
@@ -1016,7 +1017,7 @@ export const datingMatches: Design = {
         },
       ],
       choice:
-        'OpenSearch with one candidate document per profile that is not deleted, its cell center as a geo point. The filter covers the user’s side (age range, genders, active in 30 days) and the candidate’s side (the user’s age inside their range, the user’s gender in their wants). Distance on the candidate’s side depends on the pair, so the builder drops anyone whose own maximum distance is shorter than the distance it computes from the two cells. Rings of 5 km, 25 km and the user’s maximum distance, stopping at 500 hits, keep a dense city from sorting its whole population; that averages 1.5 queries a build. The page check enforces both sides again with current profiles, so the index may lag without a wrong card.',
+        'OpenSearch with one candidate document per profile that is not deleted, its cell center as a geo point. The filter covers the user’s side (age range, genders, active in 30 days) and the candidate’s side (the user’s age inside their range, the user’s gender in their wants). Distance on the candidate’s side depends on the pair, so the builder drops anyone whose own maximum distance is shorter than the distance it computes from the two cells. Seen ids cannot go into the query, a user has thousands, so the query samples instead: each ring returns 500 hits ordered by a random score seeded by the request id, and the builder moves from 5 km to 25 km to the user’s maximum distance until 200 survive its drops, which averages 1.5 queries a build. A user is marked exhausted only when the widest ring’s sample leaves fewer than 20 unseen. Starting with the small ring keeps most builds from scoring a whole city. The page check enforces both sides again with current profiles, so the index may lag without a wrong card.',
     },
     {
       question: 'How do we keep the next profile ready without overloading search?',
@@ -1193,11 +1194,11 @@ export const datingMatches: Design = {
         },
       ],
       choice:
-        'Activity buckets (today, this week, this month; anyone inactive for longer is filtered out by the query), then distance, with a tie-break seeded by user and day. That is as far as ranking goes here: the builder is the one place a ranking model would plug in later, as a reordering of the 500 candidates it already fetches.',
+        'Activity buckets (today, this week, this month; anyone inactive for longer is filtered out by the query), then distance, with a tie-break seeded by user and day, applied by the builder to the sample the query returns: the sample decides who is considered, the order who comes first. That is as far as ranking goes here: the builder is the one place a ranking model would plug in later, as a reordering of the 500 candidates it already fetches.',
     },
   ],
   wrapUp:
-    'Index profiles from the table’s stream with external versions. Build stacks in the background behind a queue capped at 200 builders, with a two-sided geo query and a Bloom filter of seen ids, and check every served card against the swipes table and both people’s current preferences, so stale stacks and lost filter bits cost slots, never wrong cards. Record each swipe with one conditional write keyed by swiper and target, and each like in one transaction with the pair item keyed by the ordered pair, so a match exists once from the second commit. Let the pairs stream write the match entries and queue a notification per person under matchId#userId, at least once. Blocks are one transaction; deletes hide at once and purge within 15 minutes.',
+    'Index profiles from the table’s stream with external versions. Build stacks in the background behind a queue capped at 200 builders, with a two-sided geo query and a Bloom filter of seen ids, and check every served card against the swipes table and both people’s current preferences, so stale stacks and lost filter bits cost slots, never wrong cards. Record each swipe with one conditional write keyed by swiper and target, and each like in one transaction with the pair item keyed by the ordered pair, so a match exists once from the second commit. Let the pairs stream write the match entries and queue a notification per person under matchId#userId, at least once. Blocks are one transaction; deletes hide at once and purge within 15 minutes unless the purge fails repeatedly on that account.',
   guarantees: {
     provides: [
       {
@@ -1257,11 +1258,11 @@ export const datingMatches: Design = {
       'OpenSearch rejects a write whose external version is not greater than the stored one.',
       'The notification service has no second effect for a repeated key within 30 days.',
       'The app keeps an unacknowledged swipe in its outbox with its clientSwipeId and retries it, and never shows a card twice in one session.',
-      'User ids are never reused, and server clocks agree within a second (matchedAt and requestedAt only measure lateness).',
+      'User ids are never reused, and server clocks agree within a second (matchedAt and requestedAt only measure lateness; startedAt only orders builds of one profile version, and a wrong order there is harmless because every page is checked).',
       'Nothing in the stack cache needs to survive: any stack or filter can be lost at any moment and is rebuilt.',
     ],
     doesNotGuarantee: [
-      'Seeing every eligible profile. Bloom filter false positives hide between about 0.03% and 1% of unseen profiles until the next rebuild, possibly someone who liked the user.',
+      'Seeing every eligible profile. Bloom filter false positives hide between about 0.03% and 1% of unseen profiles until the next rebuild, possibly someone who liked the user. A dense ring is sampled 500 at a time, so the nearest person is not always first, and a user who has swiped on more than about 96% of the widest ring can be told for an hour that nobody new is left while a few remain.',
       'Hiding cards already on a device. Up to 23 cards fetched ahead can show once after a swipe on another device, a block or a delete; a swipe on them changes nothing.',
       'Recording a swipe the server never acknowledged. The outbox retries for 7 days; a swipe from an app removed before then is gone, and the profile can come back.',
       'A refill in time during a storm. Requests beyond about 1,000 builds a second wait in the queue, and people whose 40-card cushion runs out see a loader.',
@@ -1292,7 +1293,7 @@ export const datingMatches: Design = {
         'Their two transactions touch the same pair item and one is cancelled with a TransactionConflict.',
       detection: 'DynamoDB TransactionConflict on the pairs table; nothing user-facing.',
       recovery:
-        'The API retries the cancelled one up to 3 times with jitter. It commits second, its read sees both likes and that person is told at once; the stream carries one transition record, so one pair of entries and one notification per person follow.',
+        'The API retries the cancelled one up to 3 times with jitter. It commits second, its read sees both likes and that person is told at once; the stream carries one transition record, so one pair of entries and, in effect, one notification per person follow.',
     },
     {
       scenario:
@@ -1326,7 +1327,7 @@ export const datingMatches: Design = {
       detection:
         'ElastiCache failover events through SNS; RefillsRequested and the refill queue’s age rise.',
       recovery:
-        'Lost bits put a few swiped ids back into stacks and the page check drops them. Lost stacks are rebuilt through the refill queue, each with its filter rebuilt from the swipes table, about 250 ms a build: the 40 builder slots left beside the normal load clear about 160 a second, so the backlog peaks near 9,400 and is cleared about 2 minutes after the loss.',
+        'Lost bits put a few swiped ids back into stacks and the page check drops them. Lost stacks are rebuilt through the refill queue, each with its filter rebuilt from the swipes table, about 250 ms a build: the 40 builder slots left beside the normal load clear about 160 a second, so the backlog peaks near 9,400 and is cleared about 2 minutes after the loss. The other 3.75 million holders on that shard rebuild their stack and filter at their next open: spread over about 8 hours that is at most about 130 more builds a second at 250 ms, about 33 more slots, so the builders run near 96% of their cap that evening and any further burst waits in the queue.',
     },
     {
       scenario: 'The candidate index is slow or red.',
@@ -1343,7 +1344,7 @@ export const datingMatches: Design = {
         'Edits, new profiles and deletes do not reach the index; stacks keep serving the old picture, and the page check still drops deleted people and cards that no longer fit. Purges do not wait: the purge starter reads the stream on its own.',
       detection: 'Index behind from the relay’s IteratorAge within minutes.',
       recovery:
-        'Roll back; the relay drains the stream in order, and external versions reject anything older than what is stored. A relay stalled for more than 24 hours loses records from the stream, and a rebuild of the affected documents from the profiles table repairs the index.',
+        'Roll back; the relay drains the stream in order, and external versions reject anything older than what is stored. A relay stalled for more than 24 hours loses records from the stream, and a rebuild of the affected documents from the profiles table repairs the index. The same 24 hours apply to the other two stream readers: after them, a scan of the pairs table for pairs with both likes, no end and no match entries, and of the profiles table for deleted profiles that are not yet tombstones, replays what the match relay or the purge starter missed.',
     },
     {
       scenario: 'A builder fails on every attempt for one user, for example a corrupt filter.',
@@ -1372,7 +1373,7 @@ export const datingMatches: Design = {
       scenario: 'A purge worker dies halfway through an account.',
       impact:
         'Part of the person’s pairs, entries and swipes remain for a few minutes; they are already hidden.',
-      detection: 'Lambda Errors; Purge late if the message waits more than 5 minutes.',
+      detection: 'Lambda Errors; Purge late once the message has waited about 10 minutes.',
       recovery:
         'The message returns after its 6-minute visibility and the purge starts over: every step is a repeatable write or delete, so it finishes within the 15 minutes. After 10 receives it moves to the dead-letter queue and Work parked opens a ticket.',
     },
@@ -1390,8 +1391,8 @@ export const datingMatches: Design = {
     assumptions: [
       '60 million profiles, all indexed, 40 million of them active in the last 30 days, which is what a query asks for; 20 million daily users; 30 million active in the last 48 hours, who hold a stack and a seen filter.',
       '100 swipes per daily user, 30% likes; 1% of likes complete a match. The evening peak is about 2.2 times the average.',
-      'Pages of 20 cards. 3 app opens per daily user. A build adds about 160 new cards. Each daily user gets about one refresh build a day on top of the refills: the first open of the day writes lastActiveDay, which moves the profile version, and later opens usually come within 6 hours of a build.',
-      'An average stack holder has 2,000 swipes recorded, the heaviest 50,000. 5 million filters a day are rebuilt from the swipes table.',
+      'Pages of 20 cards. 3 app opens per daily user. A build adds about 160 new cards. Each daily user gets about one refresh build a day on top of the refills: the first open of the day writes lastActiveDay, which moves the profile version, and later opens usually come within 6 hours of a build. This assumption carries weight: if all 3 opens came more than 6 hours apart, refreshes would be 60 million a day and builds about 1,850 a second at peak, over the cap of 1,000, so the excess would wait in the queue until the 6-hour rule is lengthened.',
+      'An average stack holder has 2,000 swipes recorded, the heaviest 50,000. A daily user holds about 200 match entries after a year. 5 million filters a day are rebuilt from the swipes table.',
       'Profile edits, including a once-a-day last-active update: 22 million a day. 1 million blocks, 2 million unmatches and 100,000 deletes a day.',
       'About 150,000 people swipe at once at peak, one swipe every 3 seconds. A session averages about 33 swipes; the app asks for the next page when 3 cards are left, so it holds at most 23 cards and a session ends with about 13 fetched cards unseen, two thirds of a page.',
       'Planning figures, to confirm with a load test: 1,500 requests a second per API task of 2 vCPU at full CPU; a build takes 200 ms on average with 1.5 index queries of 60 ms at p95; an index data node serves about 1,500 shard searches a second within that p95, and a query fans out to one copy of each of the 5 primary shards; a notification job takes about 80 ms.',
@@ -1444,6 +1445,11 @@ export const datingMatches: Design = {
         math: 'Likes 15,000 × 2 = 30,000, plus blocks, unmatches and purges; the read after each like 15,000. Warmed to 40,000 writes and 20,000 reads, under the per-table quota of 100,000.',
       },
       {
+        label: 'Match entries table',
+        value: 'about 12,300 read units a second at peak',
+        math: 'Match lists 1,500/s, each one strongly consistent Query over about 200 entries × 150 bytes = 30 KB, 8 read units: 12,000. The notify workers add 300 reads. Writes: 300 entries and 300 notifiedAt updates a second, plus about 3,000 purge deletes. Warmed to 20,000 reads and 10,000 writes.',
+      },
+      {
         label: 'Profiles table',
         value: 'about 58,000 reads a second at peak',
         math: 'Cards 3,500 × 20 × 0.5 = 35,000; the user’s own profile 3,500; match list cards 1,500 × 25 × 0.5 ≈ 18,750; builders 800; ≈ 58,050, 73% of the 80,000 it is warmed to. Writes about 560/s × 2 ≈ 1,100.',
@@ -1480,7 +1486,7 @@ export const datingMatches: Design = {
       },
       {
         label: 'Purges',
-        value: 'about 2.5 a second at peak, 20 workers clear about 6',
+        value: 'about 2.5 a second at peak, 20 workers clear about 4',
         math: '100,000 a day ÷ 86,400 × 2.2 ≈ 2.5/s. An average account (2,000 swipes, 600 likes) takes about 5 s: 600 pair updates 10 at a time, and 2,000 swipe deletes paced to about 500 a second, half of one partition’s limit, so a purge never throttles the person’s partition. 20 ÷ 5 s = 4/s. The heaviest, 50,000 swipes, takes about 100 s, three 45-second turns with continuations; throttles that still occur are absorbed by retrying UnprocessedItems with backoff. Deletes add about 5,000 writes a second to the swipes table at peak, and the two entry deletes per like about 3,000 a second to the match entries table, which is warmed to 10,000 writes.',
       },
       {
@@ -1503,7 +1509,7 @@ export const datingMatches: Design = {
       'Swipes are the load and the cost: 65,000 write units a second on the swipes table from swiping (95,000 with the pairs half of each like), 70,000 there with purges, and 70,000 checked reads a second, and 110 TB a year. Every choice that saves an index query (stacks, caps, rings) is cheap next to them, so the design spends reads there only where exactness needs them.',
       'The index sees 1,200 queries a second instead of 50,000, and the builder cap makes 200 queries in flight, 1,000 shard searches, its worst case, so it is sized for that worst case rather than for traffic.',
       'Correctness lives in DynamoDB; the stack cache only saves work. That is why it can keep a single replica per shard and lose its last writes on a failover.',
-      'Matches are rare next to likes, 150 a second against 15,000, so a stream relay that skips 99% of what it reads and a queue per notification cost little.',
+      'Matches are rare next to likes, 150 a second against 15,000, so a stream relay whose event filter drops 99% of the records and a queue per notification cost little.',
       'The API runs 72 tasks where 37 would carry the peak, so a zone can go. Deploys start new tasks before stopping old ones: at least 100% and at most 125% of 72, 18 new tasks at a time, and a task is ready when its health check passes because it loads nothing first.',
     ],
   },
@@ -1531,7 +1537,7 @@ export const datingMatches: Design = {
       {
         part: 'Swipe tables',
         service:
-          'Amazon DynamoDB, on demand: swipes keyed by swiperId and targetId (warmed to 100,000 reads and 90,000 writes); pairs keyed by lo#hi with a stream of new and old images (warmed to 40,000 writes and 20,000 reads); match entries keyed by userId and otherId (warmed to 10,000 writes for purges)',
+          'Amazon DynamoDB, on demand: swipes keyed by swiperId and targetId (warmed to 100,000 reads and 90,000 writes); pairs keyed by lo#hi with a stream of new and old images (warmed to 40,000 writes and 20,000 reads); match entries keyed by userId and otherId (warmed to 20,000 reads for match lists and 10,000 writes for purges)',
         why: 'The conditional put on the swipe key is the deduplication; the transaction across a swipe and its pair is the mutual-like check; the pairs stream carries the moment a match forms to the relay, so the commit is the only step.',
         watch:
           'ConsumedWriteCapacityUnits, ConsumedReadCapacityUnits, WriteThrottleEvents, ReadThrottleEvents, WriteKeyRangeThroughputThrottleEvents, TransactionConflict, ConditionalCheckFailedRequests and SuccessfulRequestLatency.',
@@ -1570,7 +1576,7 @@ export const datingMatches: Design = {
       {
         part: 'Match relay',
         service:
-          'AWS Lambda with a DynamoDB Streams event source mapping on the pairs table: batch size 100, starting at TRIM_HORIZON, retrying a failed batch until its records expire',
+          'AWS Lambda with a DynamoDB Streams event source mapping on the pairs table: batch size 100, starting at TRIM_HORIZON, retrying a failed batch until its records expire, with an event filter that passes only records whose new image has both likes and no end',
         why: 'Skips every record except a pair gaining its second like with no end, writes both match entries in a transaction that checks the pair and that both profiles are active, and queues a notification per person. A record that throws twice is parked; throttling fails the batch so the shard waits.',
         watch:
           'IteratorAge, Errors, Duration and Throttles. Custom: MatchesCreated and records parked.',
@@ -1608,7 +1614,7 @@ export const datingMatches: Design = {
         part: 'Security',
         service:
           'AWS WAF on the load balancer, IAM roles per part, AWS KMS for tables, queues and the bucket, AWS CloudTrail',
-        why: 'Only the API and the purge write swipes, pairs and profiles; only the API (unmatch, block) and the purge delete data; only the relays and the purge starter read the streams; only the builders query the index. Locations are stored as coarse cells, and distance is computed between cells, never shown as an exact figure.',
+        why: 'Only the API and the purge write swipes, pairs and profiles, and only the API (unmatch, block) and the purge delete from the tables; match entries are also written by the match relay and the notify worker, and only the index relay writes or deletes candidate documents; only the relays and the purge starter read the streams; only the builders query the index. Locations are stored as coarse cells, and distance is computed between cells, never shown as an exact figure.',
         watch: 'WAF BlockedRequests per rule, and CloudTrail events for role and key changes.',
       },
       {
@@ -1625,15 +1631,15 @@ export const datingMatches: Design = {
       'BatchGetItem reads up to 100 items and 16 MB over several tables, with ConsistentRead set per table, and returns UnprocessedKeys when throttled, retried with backoff.',
       'DynamoDB Streams keeps records 24 hours, each item’s records in order. Records of one transaction can appear at different times, so the relays act on one item’s record alone. No more than two processes should read a shard at once: the profiles stream has two readers, the index relay and the purge starter, and the pairs stream one, the match relay.',
       'A DynamoDB Streams event source mapping retries a failed batch until its records expire by default; ParallelizationFactor, 1 to 10, keeps order per item.',
-      'Alarms on AWS/DynamoDB metrics ignore missing data by default, and throttle metrics have points only in minutes with a throttle, so those alarms read FILL(metric, 0) through metric math.',
+      'Alarms on AWS/DynamoDB metrics always ignore missing data, whatever the alarm’s setting, and throttle metrics have points only in minutes with a throttle, so those alarms read FILL(metric, 0) through metric math.',
       'Point-in-time recovery keeps up to 35 days of a table’s history.',
       'An SQS message is at most 1 MiB, visibility lasts at most 12 hours and can be changed per message, and retention is at most 14 days. A dead-letter message keeps its first enqueue time. A redrive policy moves a message after 1 to 1,000 receives.',
       'SQS metrics arrive once a minute, and an idle queue can take up to 15 minutes to report again. ApproximateAgeOfOldestMessage leaves out a message received three or more times without being deleted, which moves to the back of the queue; dead-letter queues are watched by visible messages.',
-      'An SQS event source mapping scales by up to 300 concurrent invocations a minute, its maximum concurrency is between 2 and 1,000 and should not exceed the function’s reserved concurrency, and the queue’s visibility should be at least six times the function’s timeout. The account’s default concurrency is 1,000 a Region, with 100 always left unreserved, and invocations are limited to 10 times the concurrency a second. Reserved concurrency here sums to 260, and the relays and the purge starter take about one invocation per stream shard each, which grows when a table splits partitions; the quota is raised to 2,000 so they keep room. About 1,500 invocations a second at peak are far under the limit.',
+      'An SQS event source mapping scales by up to 300 concurrent invocations a minute, its maximum concurrency is between 2 and 1,000 and should not exceed the function’s reserved concurrency, and the queue’s visibility should be at least six times the function’s timeout. The account’s default concurrency is 1,000 a Region, with 100 always left unreserved, and invocations are limited to 10 times the concurrency a second. Reserved concurrency here sums to 260, and each stream reader takes up to one concurrent invocation per stream shard, which grows when a table splits partitions. The pairs table adds thousands of partitions a year, so its mapping carries an event filter, a new image with both likes and no end, and only those records, about 1% of them, invoke the match relay. The quota is raised to 2,000 so the readers keep room. About 1,500 invocations a second at peak are far under the limit.',
       'OpenSearch Multi-AZ with Standby keeps a full copy in each of three zones, serves searches from two, and activates the standby nodes in under a minute after a failure. Shards stay under 65 GB. A query searches one copy of every shard, so each query is 5 shard searches here, and a node’s search queue holds at most 1,000 tasks before it rejects. Cumulative metrics such as ThreadpoolSearchRejected are kept in memory and reset when a node is dropped or replaced, so alarms read their change through DIFF in metric math.',
-      'OpenSearch accepts a write with version_type external only if its version is greater than the stored one.',
+      'OpenSearch accepts a write with version_type external only if its version is greater than the stored one. It remembers a deleted document’s version only for index.gc_deletes, 60 seconds by default, so an older version written after that would be accepted: in-order stream retries land well inside it, a rebuild from the profiles table writes current profiles and skips deleted ones, and the page check drops a deleted person either way.',
       'ElastiCache metrics are per node; for nodes with more than 2 vCPUs EngineCPUUtilization is the one to watch. Replication to replicas is asynchronous, so a failover can lose the last writes, and failover events come through SNS. In cluster mode, the keys one script touches must hash to the same slot.',
-      'S3 DeleteObjects takes up to 1,000 keys a request. S3 supports at least 3,500 writes, deletes included, and 11,000 reads a second per prefix; one user’s prefix sees a handful.',
+      'S3 DeleteObjects takes up to 1,000 keys a request. S3 supports at least 3,500 writes, deletes included, and 11,000 reads a second per partitioned prefix; one user’s prefix sees a handful.',
       'A WAF rate-based rule can aggregate on a custom key such as a header, over windows of 1, 2, 5 or 10 minutes, with a limit of at least 10, applied near the limit rather than exactly. WAF attaches to an Application Load Balancer.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero, and RequestCount counts only requests for which a target was chosen. That is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator.',
       'ECS maximumPercent counts running, pending and stopping tasks, and minimumHealthyPercent rounds up.',
@@ -1695,7 +1701,7 @@ export const datingMatches: Design = {
       metric:
         'Lambda IteratorAge Maximum for the match relay above 30 s for 5 consecutive 1-minute periods; missing data counts as breaching',
       meaning:
-        'Match entries and notifications wait. Likes arrive every second even at night, so silence means the relay is not running. It returns to OK a few minutes after the age is under 30 s.',
+        'Match entries and notifications wait. The mapping’s filter invokes the relay only for new matches, and those form every second even at night, so silence means the relay is not running. It returns to OK a few minutes after the age is under 30 s.',
     },
     {
       name: 'Matches notified late',
@@ -1750,7 +1756,7 @@ export const datingMatches: Design = {
   evolution: {
     mvp: 'One API service, the profiles and swipes tables, the pair transaction for likes, and a builder that queries a small index on each refill. Present from day one because they are hard to add once data exists: the swipe key by swiper and target with the client swipe id, the pair key by ordered ids, profile versions, and the exact check on every served card. Left out at first: the Bloom filter (a few thousand users can be checked at build time), the builder cap, the rings, the notify queue (a direct call with the key is enough at low volume) and the purge continuations.',
     atScale: [
-      'At 10x users, the swipes table reaches 650,000 writes a second and over a petabyte a year. It moves to the Standard-Infrequent Access table class, which lowers the storage price and keeps the same reads, and its key spreads over many more partitions; the exact check stays as it is.',
+      'At 10x users, the swipes table reaches 650,000 writes a second and over a petabyte a year. It moves to the Standard-Infrequent Access table class, which lowers the storage price for higher read and write prices, worth it once storage costs more than about half of what the reads and writes do, and its key spreads over many more partitions; the exact check stays as it is.',
       'At 10x, the index splits by region of the world into separate domains, since a stack never needs candidates from another continent, and builders route by the user’s cell.',
       'At 10x, the stack cache grows to about 80 shards; stacks of users idle for more than a day are dropped first, since they are rebuilt on open anyway.',
       'At 100x, the design runs in several Regions, each owning the users who live there, with pairs that cross Regions owned by the lower id’s Region.',
