@@ -20,7 +20,7 @@ export const notificationSystem: Design = {
       'About 2,000 notifications a second on average and 5,000 at peak, for 20 million users, plus campaigns of 10 million fanned out at 20,000 a second.',
       'An accepted notification is not dropped silently: the 202 is answered only after the message is stored in a queue across Availability Zones, and every delivery a worker picks up ends in a recorded status.',
       'One effect per notification and channel: requests, queue messages and workers can repeat, and a conditional write on the notification id and channel lets one of them send. The exception, a send whose answer was lost, is stated and bounded.',
-      'A failing provider delays only its own channel (the two push platforms are one channel and wait together), a failing table delays sends but not acceptance, and neither turns a healthy message into a failure before its deadline.',
+      'A failing provider delays only its own channel (the two push platforms are one channel and wait together), a failing table delays sends but not acceptance, and neither turns a healthy message into a failure before its deadline, with one stated exception: a bulk email whose call got no answer ends as failed with the reason outcome unknown.',
       'Callers are authenticated and limited to their own templates; phone numbers, addresses, tokens and message data are encrypted at rest and kept out of logs.',
     ],
     outOfScope: [
@@ -37,12 +37,12 @@ export const notificationSystem: Design = {
     {
       name: 'Notification',
       description:
-        'One request to tell one user one thing: an id (a hash of the caller and its idempotency key, or of the campaign and the user), the user, the template and its version, the data, the lane, accepted at and expires at.',
+        'One request to tell one user one thing: an id (a hash of the caller and its idempotency key, or of the campaign and the user, written as 32 hex characters), the user, the template and its version, the data, the lane, accepted at and expires at.',
     },
     {
       name: 'Delivery',
       description:
-        'One per notification and channel, the unit that takes effect: status (sending, retry, deferred, sent, delivered, failed, suppressed), reason, claim token, lease end, provider, provider message id and timestamps. Kept 30 days.',
+        'One per notification and channel, the unit that takes effect: status (sending, retry, deferred, sent, delivered, failed, suppressed), reason, the caller, claim token, lease end, provider, provider message id and timestamps. Kept 30 days.',
     },
     {
       name: 'User preferences',
@@ -53,7 +53,7 @@ export const notificationSystem: Design = {
     {
       name: 'Template',
       description:
-        'An immutable version per channel and locale, with placeholders, the channels it goes to and a category that sets the lane.',
+        'An immutable version per channel and locale, with placeholders, the channels it goes to, a category that sets the lane and the callers allowed to use it.',
     },
     {
       name: 'Campaign',
@@ -67,7 +67,8 @@ export const notificationSystem: Design = {
     },
     {
       name: 'Daily cap counter',
-      description: 'Per user and day: the marketing messages claimed so far.',
+      description:
+        'Per user and calendar day in the user’s time zone: the marketing messages claimed so far.',
     },
   ],
   api: [
@@ -81,7 +82,7 @@ export const notificationSystem: Design = {
       method: 'GET',
       path: '/notifications/{id}',
       description:
-        'One delivery per channel with its status, reason and timestamps. A notification that no worker has picked up yet has no delivery, and the answer is 404.',
+        'One delivery per channel with its status, reason and timestamps. A notification that no worker has picked up yet has no delivery, and the answer is 404. Each delivery row stores the caller that asked for it, and another caller’s id is answered 404 as well.',
     },
     {
       method: 'POST',
@@ -108,9 +109,9 @@ export const notificationSystem: Design = {
     },
     {
       method: 'PUT',
-      path: '/users/{id}/devices/{token}',
+      path: '/users/{id}/devices/{deviceId}',
       description:
-        'Registers or refreshes a push token with its platform and sets updated at. DELETE removes it on sign-out.',
+        'Body: platform and token. Registers or refreshes a push token and sets updated at. The deviceId is a hash of the token, so the token itself stays out of paths and access logs. DELETE removes it on sign-out.',
     },
   ],
   dataFlow: [
@@ -309,7 +310,7 @@ export const notificationSystem: Design = {
       {
         title: 'A campaign blocks sign-in codes',
         narration:
-          'A caller starts a campaign of 10 million pushes through the API. A fan-out job reads the audience and, at first, writes every message to the one queue there is, 20,000 a second for about 8 minutes. Workers drain 10,000 a second, so 5 million messages are waiting when a sign-in code arrives. It waits about 8 minutes, longer than the 5 minutes the code is valid.',
+          'A caller starts a campaign of 10 million pushes through the API. A fan-out job reads the audience and, at first, writes every message to the one queue there is, 20,000 a second for about 8 minutes. Workers drain 10,000 a second, so 5 million messages are waiting when a sign-in code arrives. It waits about 8 minutes behind the campaign alone, and the live traffic on the same queue only adds to that: longer than the 5 minutes the code is valid.',
         tradeoff:
           'More workers do not help: the push providers set the drain rate, and the code still waits behind everything queued before it. The messages differ in how long they can wait, and one queue cannot express that.',
         nodes: ['api', 'fanout', 'standard', 'workers'],
@@ -338,7 +339,7 @@ export const notificationSystem: Design = {
         narration:
           'Two more queues join. The template’s category sets the lane, not the caller: the API puts transactional messages on urgent, activity on standard and marketing on bulk, and the fan-out job writes only to bulk. Each lane is in fact a queue per channel, seven in all because SMS carries urgent messages only; the diagram draws one box per lane.',
         tradeoff:
-          'Seven queues with their dead-letter queues are more to run and to watch than one, and a campaign can no longer sit in front of a code. Fixing the lane on the template means a team cannot mark its promotion urgent to jump the line; the cost is that a new kind of message needs a template review before it can use the urgent lane.',
+          'Seven queues and three dead-letter queues, one per lane, are more to run and to watch than one, and a campaign can no longer sit in front of a code. Fixing the lane on the template means a team cannot mark its promotion urgent to jump the line; the cost is that a new kind of message needs a template review before it can use the urgent lane.',
         nodes: ['api', 'fanout', 'urgent', 'standard', 'bulk'],
         travel: [
           ['api', 'urgent'],
@@ -406,8 +407,8 @@ export const notificationSystem: Design = {
           p95Latency: '30 ms',
           errorRate: '0.01%',
           custom: [
-            { label: 'SMS vendor errors', value: '60%', alert: true },
-            { label: 'Urgent to provider p99', value: '4 s' },
+            { label: 'SMS vendor calls failing', value: '60%', alert: true },
+            { label: 'Urgent to provider p99', value: '4 to 5 s' },
           ],
         },
         load: { workers: 60, providers: 90, backup: 40 },
@@ -534,12 +535,12 @@ export const notificationSystem: Design = {
           from: 'api',
           to: 'api',
           label: 'check caller and template; id = hash(caller, key)',
-          note: 'The template registry is cached in memory and refreshed every minute: it says which callers may use the template, which channels it goes to, its category and the data fields it needs. Versions are immutable, and the API pins the current one into the message. No store is read, so the API depends only on the queue.',
+          note: 'The template registry is a small table written by the template tooling. Each API task holds a copy in memory, refreshes it every minute and keeps the last good copy when a refresh fails: it says which callers may use the template, which channels it goes to, its category and the data fields it needs. Versions are immutable, and the API pins the current one into the message. A caller or a template removed from the registry therefore stays usable for up to a minute, or until the registry answers again. No store is read in the request, so accepting depends only on the queue.',
         },
         {
           from: 'api',
           to: 'sqs',
-          label: 'SendMessage {id, userId, template@version, channel, data, expiresAt}',
+          label: 'SendMessage {id, caller, userId, template@version, channel, data, expiresAt}',
           note: 'One message per channel of the template, on the queue of that channel and lane. A transactional template expires 5 minutes after it is accepted. If a template has two channels and one send fails, the answer is 503 and the caller repeats the request with the same key; the message that did get through is claimed once like any other.',
         },
         {
@@ -1210,7 +1211,7 @@ export const notificationSystem: Design = {
         },
       ],
       choice:
-        'A fixed share per task and a per-user counter. The bulk push budget is 10,000 a second, which with the standard lane keeps the Android provider at about 73% of its default quota. Marketing is capped at 3 messages per user per day: the first claim of a marketing delivery also increments the day’s counter if it is below 3, and a claim that fails on the counter records the delivery as suppressed with the reason frequency cap. Urgent and standard messages are exempt.',
+        'A fixed share per task and a per-user counter. The bulk push budget is 10,000 a second, which with the standard lane keeps the Android provider at about 73% of its default quota. Marketing is capped at 3 messages per user per day, the calendar day in the time zone on the user’s row, which the worker has just read: the first claim of a marketing delivery also increments the day’s counter if it is below 3, and a claim that fails on the counter records the delivery as suppressed with the reason frequency cap. Urgent and standard messages are exempt.',
     },
     {
       question: 'What happens to queued messages when a provider is down?',
@@ -1232,7 +1233,7 @@ export const notificationSystem: Design = {
         },
       ],
       choice:
-        'After three failed calls in a receive, the worker sets the delivery to retry, queues a copy with a delay that doubles from 5 seconds up to the queue’s 15-minute maximum, and deletes the original. Each task has a circuit breaker per provider that opens when half of its last 20 calls failed and then stops receiving, trying one message every 30 seconds. The bound is the message’s deadline: 5 minutes for urgent, 24 hours for standard and bulk, after which the delivery ends as failed with the reason expired. Only urgent SMS has a second vendor: a sign-in code is the one urgent message a user is blocked on, while an urgent push or email alert that outlasts 5 minutes of outage is accepted as expired.',
+        'After three failed calls in a receive, the worker sets the delivery to retry, queues a copy with a delay that doubles from 5 seconds up to the queue’s 15-minute maximum, and deletes the original. Each task has a circuit breaker per provider that opens when half of its last 20 calls failed and then stops receiving, trying one message every 30 seconds. The bound is the message’s deadline: 5 minutes for urgent, 24 hours for standard and bulk, after which the delivery ends as failed with the reason expired. The one send that ends earlier is a bulk email whose call got no answer, given up as outcome unknown as decided above. Only urgent SMS has a second vendor: a sign-in code is the one urgent message a user is blocked on, while an urgent push or email alert that outlasts 5 minutes of outage is accepted as expired.',
     },
     {
       question: 'How does a campaign to millions of users start, and stop?',
@@ -1254,7 +1255,7 @@ export const notificationSystem: Design = {
         },
       ],
       choice:
-        'Chunk messages on a fan-out queue. The id of each bulk message is a hash of the campaign and the user, so a chunk that runs twice changes nothing a user can see. Stopping is one write that sets the campaign to cancelled whatever state it is in. It creates the row if the start message has not been processed yet, and it applies after the status is done too, when the fan-out has finished and millions of messages still wait in the bulk queue. Nothing writes over cancelled: the start write requires that no row exists, and done is set only from running. Fan-out workers read the status before each chunk, and bulk workers read it through a 10-second in-memory cache before each send and record the delivery as suppressed with the reason campaign cancelled. The cache can serve "running" for up to 10 seconds after the cancel, which is the stated delay.',
+        'Chunk messages on a fan-out queue. The id of each bulk message is a hash of the campaign and the user, so a chunk that runs twice changes nothing a user can see. Stopping is one write that sets the campaign to cancelled whatever state it is in. It creates the row if the start message has not been processed yet, and it applies after the status is done too, when the fan-out has finished and millions of messages still wait in the bulk queue. Nothing writes over cancelled: the start write requires that no row exists, and done is set only from running. Fan-out workers read the status before each chunk, and bulk workers read it before each send through a 10-second in-memory cache, refreshed with a consistent read, and record the delivery as suppressed with the reason campaign cancelled. The cache can serve "running" for up to 10 seconds after the cancel, which is the stated delay.',
     },
     {
       question: 'When do we check preferences?',
@@ -1342,7 +1343,7 @@ export const notificationSystem: Design = {
         },
       ],
       choice:
-        'Callers present a short-lived token and are checked against the template’s list of allowed callers. Phone numbers, addresses and tokens live in one table encrypted with a KMS key, and each worker pool’s role can read only that table, its own queues and its own provider secret, held in Secrets Manager. Queue messages are encrypted at rest and carry the data for the template, which can include a sign-in code, so their bodies are never logged. A body can stay in a queue for its retention, 4 days or 14 in a dead-letter queue; only sending stops at the lane’s deadline. The deliveries table stores statuses and ids, not rendered text. Marketing email carries a signed unsubscribe link, and email is sent from a domain with SPF, DKIM and DMARC in place.',
+        'Callers present a short-lived token and are checked against the template’s list of allowed callers, in a copy of the registry that each API task refreshes every minute, so a caller taken off a list is refused within about a minute. Phone numbers, addresses and tokens live in one table encrypted with a KMS key, and each worker pool’s role reaches only its own queues, the tables it works with and its own provider secret, held in Secrets Manager. Queue messages are encrypted at rest and carry the data for the template, which can include a sign-in code, so their bodies are never logged. A body can stay in a queue for its retention, 4 days or 14 in a dead-letter queue; only sending stops at the lane’s deadline. The deliveries table stores statuses and ids, not rendered text. Marketing email carries a signed unsubscribe link, and email is sent from a domain with SPF, DKIM and DMARC in place.',
     },
   ],
   wrapUp:
@@ -1396,7 +1397,7 @@ export const notificationSystem: Design = {
     ],
     doesNotGuarantee: [
       'A single copy of an urgent or standard email or SMS. When a send is in doubt, it is sent again, and the user can see it twice.',
-      'That a bulk email in doubt arrived. It is recorded as failed with the reason outcome unknown, although the provider may have sent it.',
+      'That a bulk email in doubt arrived. It is recorded as failed with the reason outcome unknown, although the provider may have sent it. During an email provider outage that times out instead of answering errors, each task gives up about ten bulk emails before its breaker opens and one per probe after that, well before their 24-hour deadline.',
       'Arrival on the device. A push ends at sent: the push providers give no receipt, they drop a message that passes its expiration, and one of them stores a single notification per app for a device that is offline. A code sent through the second SMS vendor ends at sent too, because its receipts are not collected.',
       'Independence of the two push platforms. They share a queue and a pool per lane, so an outage of either provider delays pushes to both, and a user with devices on both can get a notification on one device only: sent means at least one device accepted, and the device that failed is not retried.',
       'Order between two notifications for the same user. Queues do not keep order, and lanes drain at different speeds.',
@@ -1535,7 +1536,7 @@ export const notificationSystem: Design = {
       {
         label: 'Campaign drain',
         value: '~17 minutes, 5M queued at the worst moment, 8.3 minutes of wait',
-        math: '10M ÷ 10,000/s = 1,000 s. After 500 s of fan-out, 10M − 500 × 10,000 = 5M wait; the last message queued waits 5M ÷ 10,000/s = 500 s. In one shared queue, a sign-in code would wait those 500 s.',
+        math: '10M ÷ 10,000/s = 1,000 s. After 500 s of fan-out, 10M − 500 × 10,000 = 5M wait; the last message queued waits 5M ÷ 10,000/s = 500 s. In one shared queue, a sign-in code would wait those 500 s, and more once the live push traffic that shares the queue and the provider rate is counted.',
       },
       {
         label: 'Android provider quota',
@@ -1556,7 +1557,7 @@ export const notificationSystem: Design = {
         label: 'Table throughput at peak',
         value:
           '~40K write units on the deliveries table and ~20K on the users table, ~15K read units on each, per second',
-        math: 'Deliveries: steady 5,000/s × 2 writes (claim, result) = 10,000, plus campaign 10,000/s × 3 (its row of the claim transaction at double cost = 2, plus the result = 1) = 30,000, in all 40,000. Users: 10,000/s × 2 (the cap counter row of the same transaction, at double cost) = 20,000. Together 60,000, of which 50,000 come from the campaign. Reads: 15,000 sends/s × 1 on each table (delivery row, user row) = 15,000 each.',
+        math: 'Deliveries: steady 5,000/s × 2 writes (claim, result) = 10,000, plus campaign 10,000/s × 3 (its row of the claim transaction at double cost = 2, plus the result = 1) = 30,000, in all 40,000. Users: 10,000/s × 2 (the cap counter row of the same transaction, at double cost) = 20,000. Together 60,000, of which 50,000 come from the campaign. Receipt updates (5,000/s × 10% that is email or SMS = 500) and the deferral transactions of quiet hours (5,000/s × 3% = 150, at double cost) add under 1,000 on the deliveries table, inside the rounding. Reads: 15,000 sends/s × 1 on each table (delivery row, user row) = 15,000 each.',
       },
       {
         label: 'Worst handling of one receive',
@@ -1588,7 +1589,7 @@ export const notificationSystem: Design = {
         part: 'Notification API',
         service:
           'An internal Application Load Balancer that serves only this API, Amazon ECS on AWS Fargate',
-        why: 'A stateless service that checks the caller and the template from memory and makes one queue send per channel. It reads no table on the send path, so it stays up when the tables do not. The preferences, devices and cancel calls write straight to DynamoDB.',
+        why: 'A stateless service that checks the caller and the template from memory and makes one queue send per channel. The memory is a copy of the template registry, a small DynamoDB table that each task reads when it starts and every minute after; a task that cannot refresh keeps its last good copy, so a change to the registry takes up to a minute, and longer while that table is down. It reads no table on the send path, so it stays up when the tables do not. The preferences, devices and cancel calls write straight to DynamoDB.',
         watch:
           'ALB TargetResponseTime, RequestCount, HTTPCode_Target_5XX_Count and HTTPCode_ELB_5XX_Count; ECS CPUUtilization.',
       },
@@ -1700,7 +1701,7 @@ export const notificationSystem: Design = {
       'DynamoDB time to live deletes a row within a few days of its expiry, not at it. A row that outlives 30 days only makes the idempotency window longer.',
       'The Android push service allows 600,000 messages a minute per project by default and answers 429 above it; a single device takes at most 240 messages a minute and 5,000 an hour.',
       'The Android push service keeps at most four collapse keys per device, so the notification id goes in the notification tag, which replaces a notification already shown, and not in the collapse key.',
-      'The Apple push service accepts a collapse identifier of at most 64 bytes and a payload of at most 4 KB, stores one notification per app for a device that is offline, and answers 410 with a timestamp for a token that is no longer active and 429 when one token gets too many requests in a row.',
+      'The Apple push service accepts a collapse identifier of at most 64 bytes, which the 32 hex characters of a notification id fit, and a payload of at most 4 KB, stores one notification per app for a device that is offline, and answers 410 with a timestamp for a token that is no longer active and 429 when one token gets too many requests in a row.',
       'Amazon SES grants a daily quota and a maximum send rate per account and Region, counted per recipient; a new account in the sandbox has 200 messages a day and 1 a second. A send above the daily quota is rejected.',
       'Amazon SES places an account under review at a bounce rate of 5% or a complaint rate of 0.1%, and may pause its sending at 10% or 0.5%. It sends no EventBridge event of its own when it pauses an account: it adds an SES sending paused event to the AWS Health Dashboard, emails the account’s address and shows the pause in the EnforcementStatus field of GetAccount, so the reputation alarms are the early signal.',
       'Amazon SES accepts a message to an address on the account’s suppression list and does not send it; the list fills from hard bounces and complaints.',
@@ -1766,14 +1767,14 @@ export const notificationSystem: Design = {
       metric:
         'SQS ApproximateAgeOfOldestMessage (maximum) on any urgent queue above 3 s for one 1-minute period; missing data is not breaching, because an empty queue has no age',
       meaning:
-        'Sign-in codes or security alerts are waiting: the urgent pool is down or too small, a provider is failing, or the tables are. It fires at 3 seconds of waiting, below the 5-second target, and it comes from the queue, so it works with every worker dead. The queue reports once a minute, so it fires a minute or two after the lane falls behind. A message in flight counts toward the age until it is deleted, so one task that dies holding a code, or one call that waits out a 4-second timeout, can fire it too: a late code worth a look, not a lane that is down.',
+        'Sign-in codes or security alerts are waiting: the urgent pool is down or too small, a provider is failing, or the tables are. It fires at 3 seconds of waiting, below the 5-second target, and it comes from the queue, so it works with every worker dead. The queue reports once a minute, so it fires a minute or two after the lane falls behind. A message in flight counts toward the age until it is deleted, so one task that dies holding a code, or one call that waits out a 4-second timeout, can fire it too: a late code worth a look, not a lane that is down. So can a repeat that met another worker’s live claim, which is left in the queue for its 30-second visibility timeout; that is rare, because a repeat usually arrives after the row is final.',
     },
     {
       name: 'Standard lane behind',
       metric:
         'SQS ApproximateAgeOfOldestMessage (maximum) on any standard queue above 15 s for one 1-minute period; missing data is not breaching',
       meaning:
-        'Activity notifications are late, at half of the 30-second target. Check the pool’s size against its backlog and the provider error rate.',
+        'Activity notifications are late, at half of the 30-second target. Check the pool’s size against its backlog and the provider error rate. A single message can fire it without a backlog: one held by a task that died, or a repeat that met a live claim and waits out its 30-second visibility timeout.',
     },
     {
       name: 'Bulk lane behind',
@@ -1808,7 +1809,7 @@ export const notificationSystem: Design = {
       metric:
         'Custom, from the workers, per provider: failed or unanswered calls above 20% for 2 minutes, or more than half of a pool’s breakers open; missing data is not breaching',
       meaning:
-        'A provider is down, throttling or rejecting our credentials. Its channel waits in every lane, both push platforms together when either push provider fails, and nothing fails before its deadline, except urgent messages after 5 minutes; urgent SMS should already be on the second vendor. Workers publish this, so if they are down this alarm is silent and the lane alarms fire from the queues.',
+        'A provider is down, throttling or rejecting our credentials. Its channel waits in every lane, both push platforms together when either push provider fails, and nothing fails before its deadline, except urgent messages after 5 minutes and bulk email calls that got no answer, which end as outcome unknown: about ten per task before its breaker opens and one probe per task every 30 seconds; urgent SMS should already be on the second vendor. Workers publish this, so if they are down this alarm is silent and the lane alarms fire from the queues.',
     },
     {
       name: 'Sends in doubt',
@@ -1836,7 +1837,8 @@ export const notificationSystem: Design = {
     atScale: [
       'At 10x (50,000 a second at peak, campaigns of 100 million), provider quotas come first: a campaign at 10,000 a second would take almost three hours, so the push quotas are raised with the providers and the bulk budget follows them.',
       'At 10x, the claim transaction for the daily cap is the largest cost on the two tables. Marketing claims become single writes, and the cap moves to a counter updated after the send, which can let a user get a fourth message on a bad day.',
-      'At 10x, bulk delivery rows are kept 7 days and the others 30, which cuts the table by most of its size, and one release task is no longer enough: several tasks each take a lease on a range of shards, with a conditional write per lease.',
+      'At 10x, the deliveries table would hold about 27 TB at 30 days, and bulk rows are only about 5% of it, so shortening them alone saves little. Every row is kept 7 days, still longer than the 4 days a lane queue keeps a message, which cuts the table by about three quarters; final statuses older than that are exported to object storage for support questions, and the idempotency window is stated as 7 days.',
+      'At 10x, one release task is no longer enough: several tasks each take a lease on a range of shards, with a conditional write per lease.',
       'At 10x, marketing email moves to its own account with the email provider, so a bad list cannot pause sign-in mail.',
       'At 100x, one region is too far from most users and too large to fail at once. Each region runs the whole design for the users whose home it is, a campaign is split by home region before fan-out, and a user’s deliveries are claimed only in that region, because the claim is exact only inside one table.',
     ],
