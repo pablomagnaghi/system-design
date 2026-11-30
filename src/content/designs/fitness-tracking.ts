@@ -11,7 +11,8 @@ export const fitnessTracking: Design = {
     functional: [
       'Record a run or a ride on the phone with or without signal: GPS about once a second, with distance, pace and time computed on the device.',
       'Save and upload an activity, also hours or days later for one recorded offline. A retry never creates a second activity, and a large file resumes from the parts already stored.',
-      'View an activity: stats, splits, a map with the athlete’s privacy zones cut out for everyone else, and its segment efforts with their ranks.',
+      'View an activity: stats, splits, a map with the athlete’s privacy zones cut out for everyone else, and its segment efforts, each with the athlete’s rank on that segment’s leaderboard.',
+      'An athlete’s profile: their activities, newest first, 20 a page.',
       'Segment leaderboards: the best time of each athlete on a stretch of road or trail, fastest first, overall and among the athletes I follow, with my own rank.',
       'A feed of the activities of the athletes I follow, newest first.',
       'Edit an activity (visibility, crop of the start or the end, delete) or change privacy zones, and see efforts, leaderboards and feeds corrected. Only activities visible to everyone count on leaderboards.',
@@ -23,12 +24,13 @@ export const fitnessTracking: Design = {
       'Freshness, over 28 days: 99% of stats ready within 30 seconds of the upload or edit, 99% of activities in followers’ feed lists within 2 minutes, and 99% of new efforts and of removals (delete, visibility, privacy zone, flag) applied to the bests, the leaderboards’ source of truth, within 5 minutes; the sorted sets follow within about a second.',
       'A deleted or hidden activity is gone from its own page at the next request, and feed pages drop it when they read its row, before any derived data is corrected.',
       'API: 99.9% of requests answered within 300 ms and without a 5xx, over 28 days. The file bytes go straight to object storage and are not in it.',
-      'About 10,500 reads a second at peak: feed pages, activity pages and leaderboards. Five years of history are kept, and history can be matched again when the matcher improves.',
+      'About 10,500 reads a second at peak: feed pages, activity pages and leaderboards. Activities are kept until their athlete deletes them, with storage sized here for the first five years, and history can be matched again when the matcher improves.',
       'Losing one of three Availability Zones keeps uploads, processing and reads inside their objectives.',
     ],
     outOfScope: [
       'Live tracking for spectators during an activity.',
-      'Comments, kudos, clubs, challenges and payments.',
+      'Comments, likes, clubs, challenges and payments.',
+      'The follow and unfollow calls, athlete search and suggestions: a follow is one item put or deleted in the follows table, which this design reads.',
       'Creating segments, and matching a new segment against history: a new segment counts activities matched after it is created.',
       'Watches and sensors that sync on their own: they sync through the phone app, which uploads like any other activity.',
       'Map tiles and routing: the app draws the stored path on a map provider’s tiles.',
@@ -45,7 +47,7 @@ export const fitnessTracking: Design = {
     {
       name: 'Activity',
       description:
-        'Keyed by athleteId and activityId, the random id the phone generated, so the id is unique per athlete by construction. type, startTime, size and SHA-256 of the file (and of each 5 MiB part for a larger file), uploadId of a multipart upload, state (uploading or received), deleted, visibility (everyone, followers or only me), flagged, crop, zones (a copy of the athlete’s zones with their zonesSeq), editSeq (plus 1 on every edit), changedAt (when the last upload or edit committed), processedSeq with processedAt, matchToken (plus 1 when a match run claims the activity), matcherVersion (the newest matcher that has claimed it), matchedSeq and matchedVersion (written together when a run finishes), stats, splits, bounding box, a path of about 300 points and effortKeys, the keys of its efforts. About 3 KB once processed. A local secondary index on athleteId and startTime, keys only, lists an athlete’s latest activities for profile pages and feed rebuilds.',
+        'Keyed by athleteId and activityId, the random id the phone generated, so the id is unique per athlete by construction. type, startTime, size and SHA-256 of the file (and of each 5 MiB part for a larger file), uploadId of a multipart upload, state (uploading or received, and expired for the moment the cleanup of an abandoned upload takes), deleted, visibility (everyone, followers or only me), flagged, crop, zones (a copy of the athlete’s zones with their zonesSeq), editSeq (plus 1 on every edit), changedAt (when the last upload or edit committed), processedSeq with processedAt, matchToken (plus 1 when a match run claims the activity), matcherVersion (the newest matcher that has claimed it), matchedSeq and matchedVersion (written together when a run finishes), stats, splits, bounding box, a path of about 300 points and effortKeys, the keys of its efforts. About 3 KB once processed for a typical activity; a long ride with hundreds of effortKeys is larger. A local secondary index on athleteId and startTime, keys only, lists an athlete’s latest activities for profile pages and feed rebuilds.',
     },
     {
       name: 'Track',
@@ -88,7 +90,7 @@ export const fitnessTracking: Design = {
       method: 'PUT',
       path: '/activities/{activityId}',
       description:
-        'Body: type, startTime, size, sha256, and a sha256 per 5 MiB part when the file is larger than 5 MiB. One transaction puts the activity in state uploading, only if it does not exist under this athlete, with a copy of the athlete’s zones checked against their zonesSeq. Answers 201 with a presigned upload URL valid for an hour, or one per part. A retry with the same sha256 gets 200 with the activity’s state and, while it is still uploading, fresh URLs for whatever is not stored yet; a different sha256 is a 409. If the multipart upload was already aborted by the 7-day lifecycle rule while the row waits for its TTL, the retry starts a new upload, replacing the uploadId it found under a condition on it, and moves expiresAt 7 days ahead. Files over 50 MB get a 413.',
+        'Body: type, startTime, size, sha256, and a sha256 per 5 MiB part when the file is larger than 5 MiB. One transaction puts the activity in state uploading, only if it does not exist under this athlete, with a copy of the athlete’s zones checked against their zonesSeq. Answers 201 with a presigned upload URL valid for an hour, or one per part. A retry with the same sha256 gets 200 with the activity’s state and, while it is still uploading, fresh URLs for whatever is not stored yet; a different sha256 is a 409. If the multipart upload was already aborted by the 7-day lifecycle rule while the row waits for its TTL, the retry starts a new upload, replacing the uploadId it found under a condition on it, and moves expiresAt 7 days ahead. A row in state expired, which the cleanup of an abandoned upload holds for a moment, gets a 503 here and on complete, and the phone repeats the call. Files over 50 MB get a 413.',
     },
     {
       method: 'PUT',
@@ -106,19 +108,19 @@ export const fitnessTracking: Design = {
       method: 'GET',
       path: '/activities/{athleteId}/{activityId}',
       description:
-        'A strongly consistent read; 404 when deleted or not visible to the reader. Stats, splits, the path with the athlete’s zones cut out unless the reader is the owner, and the efforts with their ranks, read by the keys on the row.',
+        'A strongly consistent read; 404 when deleted or not visible to the reader. Stats, splits, the path with the athlete’s zones cut out unless the reader is the owner, and the efforts, read by the keys on the row, each with the rank of the athlete’s best on that segment, which is not the rank of this effort unless it is the best.',
     },
     {
       method: 'PATCH',
       path: '/activities/{activityId}',
       description:
-        'Body: visibility or crop, with If-Match set to the editSeq read. One conditional write changes it and adds 1 to editSeq; a stale editSeq is a 412. Moderation sets flagged the same way.',
+        'Body: visibility or crop, with If-Match set to the editSeq read. One conditional write changes it and adds 1 to editSeq; a stale editSeq is a 412. Moderation sets flagged the same way, through an internal call that names the athlete, PATCH /internal/activities/{athleteId}/{activityId}, since a moderator’s session is not the owner’s.',
     },
     {
       method: 'DELETE',
       path: '/activities/{activityId}',
       description:
-        'Sets deleted and adds 1 to editSeq with a conditional write; an activity still uploading is removed outright, together with raw/{athleteId}/{activityId} and its multipart upload, which the API aborts. A repeat answers 204.',
+        'Sets deleted and adds 1 to editSeq with a conditional write. For an activity still uploading the API first deletes raw/{athleteId}/{activityId} and aborts its multipart upload, and only then removes the row, under a condition on state = uploading. A crash in between leaves the row, so a repeat of the call or the row’s TTL cleanup finishes the job, and a complete that won the race fails that condition and turns the delete into the normal path. The app drops its copy when the athlete deletes, so no later retry of the creating PUT brings the activity back. A repeat answers 204.',
     },
     {
       method: 'PUT',
@@ -129,6 +131,12 @@ export const fitnessTracking: Design = {
       method: 'GET',
       path: '/feed?cursor=',
       description: 'The reader’s feed, 20 cards a page, newest first.',
+    },
+    {
+      method: 'GET',
+      path: '/athletes/{athleteId}/activities?cursor=',
+      description:
+        'A profile page: the athlete’s 20 latest activities visible to the reader, from the local index by start time and one batch read of the rows.',
     },
     {
       method: 'GET',
@@ -284,7 +292,7 @@ export const fitnessTracking: Design = {
         narration:
           'When the athlete saves, the phone gives the activity a random id and keeps it with the file. A PUT to that id creates the activity in state uploading, keyed by athlete and id, only if it does not exist, and answers with a presigned URL. The phone sends the 60 KB file straight to track storage with its SHA-256, which storage checks before it stores it, then calls complete: the API checks the object’s size and checksum and moves the activity to received with a conditional write. Only that 200 lets the phone delete its copy, and a retry of any step finds the same activity and the same object.',
         tradeoff:
-          'A server-generated id turns every lost response into a possible second run. The phone’s id, scoped to its athlete, makes every step repeatable; the cost is one more call per upload, and a file nobody completes stays in storage. Sending the bytes straight to storage keeps 600 GB a day off the API; files over 5 MiB, about 0.5%, go in parts of 5 MiB, so a dropped connection resends one part and not the file.',
+          'A server-generated id turns every lost response into a possible second run. The phone’s id, scoped to its athlete, makes every step repeatable; the cost is one more call per upload, and a file nobody completes stays in storage until its row expires. Sending the bytes straight to storage keeps 600 GB a day off the API; files over 5 MiB, about 0.5%, go in parts of 5 MiB, so a dropped connection resends one part and not the file.',
         nodes: ['phone', 'api', 'tracks', 'activities'],
         travel: [
           ['phone', 'api', 'PUT'],
@@ -426,7 +434,7 @@ export const fitnessTracking: Design = {
         narration:
           'For every segment the activity touched, the matcher recomputes the athlete’s best: it reads the best row and its seq, queries that athlete’s efforts on the segment with a strongly consistent read, takes the fastest ranked one, ties to the earlier start, and writes it only if seq is still the one read. Two activities of the same athlete finishing at once cannot overwrite each other: the second write fails and recomputes. The best table’s stream feeds an applier that sets the athlete’s score in the segment’s sorted set with a script that applies a seq only if it is newer than the one stored.',
         tradeoff:
-          'Lowering the score in the sorted set straight from each effort is faster but cannot undo: when the best effort is deleted, only the efforts table knows the next best. Recomputing from the efforts costs two reads per segment and makes adds, deletes and repeats the same operation. The sorted sets live in a durable in-memory store that acknowledges a write only once it is in a log across zones, so ranks come in milliseconds and a failover loses nothing acknowledged.',
+          'Lowering the score in the sorted set straight from each effort is faster but cannot undo: when the best effort is deleted, only the efforts table knows the next best. Recomputing from the efforts costs a read of the best and a query of the athlete’s efforts on the segment, a query that grows with the efforts the pair has collected, and makes adds, deletes and repeats the same operation. The sorted sets live in a durable in-memory store that acknowledges a write only once it is in a log across zones, so ranks come in milliseconds and a failover loses nothing acknowledged.',
         nodes: ['matcher', 'efforts', 'boards'],
         travel: [
           ['matcher', 'efforts'],
@@ -469,7 +477,7 @@ export const fitnessTracking: Design = {
       {
         title: 'Read the feed and a leaderboard',
         narration:
-          'Ben opens the app. The API reads the newest 20 keys of his list, then those 20 activity rows in one batch read, and drops any that are deleted, only me, or followers-only from an athlete he no longer follows; each map has its athlete’s privacy zones cut out. A segment’s overall leaderboard is a range of its sorted set, and his rank is one more command. The friends board asks the same sorted set for the scores of the athletes he follows in one command and sorts the result.',
+          'Ben opens the app. The API reads the newest 20 keys of his list, then those 20 activity rows in one batch read and their authors’ names in another, from the athlete table, and drops any that are deleted, only me, or followers-only from an athlete he no longer follows; each map has its athlete’s privacy zones cut out. A segment’s overall leaderboard is a range of its sorted set, and his rank is one more command. The friends board asks the same sorted set for the scores of the athletes he follows in one command and sorts the result.',
         tradeoff:
           'A sorted set per reader for friends boards would multiply memory by the follow count. Asking for the scores of a follow list costs work per view in proportion to it, small for the usual 150. Reading the row behind every feed card costs 20 reads a page, about 31,500 read units a second at peak, and is what makes a delete or a privacy change show before any list is cleaned.',
         nodes: ['friend', 'api', 'feeds', 'activities', 'boards'],
@@ -562,7 +570,7 @@ export const fitnessTracking: Design = {
           to: 'acts',
           label:
             'TransactWriteItems: Put (a42, c81f) uploading, editSeq 1, matchToken 0, zones at zonesSeq 3, expiresAt in 7 days IF not exists; ConditionCheck athlete a42 zonesSeq = 3',
-          note: 'The zones are copied onto the activity so every later read can cut the map without reading the athlete. If the zones changed since the API read them, the check fails and the API reads them again. expiresAt lets the table remove an upload nobody completes.',
+          note: 'The zones are copied onto the activity so every later read can cut the map without reading the athlete. If the zones changed since the API read them, the check fails and the API reads them again. expiresAt lets the table remove an upload nobody completes, and the dispatcher then deletes its file.',
         },
         {
           from: 'api',
@@ -730,7 +738,7 @@ export const fitnessTracking: Design = {
           to: 'tables',
           label:
             'GetItem (a42, c81f) ConsistentRead: editSeq 1, everyone, matchToken 0, no matcherVersion',
-          note: 'The job is a repeat only if matchedSeq and matchedVersion already say 1 and 8; then it is deleted. A row whose matcherVersion is above 8 belongs to a newer matcher: an older task deletes the job only if matchedSeq already equals the row’s editSeq and matchedVersion equals the row’s matcherVersion, so a newer run that died halfway is never taken for finished, and otherwise hands it back with ChangeMessageVisibility 0 for a newer task, without counting a try, and counts it in HandedBack; each hand-back is still a receive for SQS, far under the 100 a deploy of minutes can use up. A rollback is always deployed under a higher version number, so a fleet never runs only an older number, and the history runner starts only once a deploy has completed.',
+          note: 'The job is a repeat only if matchedSeq and matchedVersion already say 1 and 8; then it is deleted. A row whose matcherVersion is above 8 belongs to a newer matcher: an older task deletes the job only if matchedSeq already equals the row’s editSeq and matchedVersion equals the row’s matcherVersion, so a newer run that died halfway is never taken for finished, and otherwise hands it back for a newer task by setting its visibility to 10 seconds, without counting a try, and counts it in HandedBack. SQS still counts every hand-back as a receive: at 10 seconds apart, a deploy of 10 minutes uses at most 60 of the 100 before the dead-letter queue, and a deploy stalled for longer parks such jobs there, where Work parked shows them and a redrive returns them. A rollback is always deployed under a higher version number, so a fleet never runs only an older number, and the history runner starts only once a deploy has completed.',
         },
         {
           from: 'm',
@@ -830,7 +838,7 @@ export const fitnessTracking: Design = {
           from: 'api',
           to: 'boards',
           label: 'Ben: ZRANGE b:{s311} 0 49 WITHSCORES; ZRANK b:{s311} a77',
-          note: 'The first page of the overall board and his own rank. Names come from the athlete table through a 5-minute cache in each API task.',
+          note: 'The first page of the overall board and his own rank. Names come from the athlete table, one eventually consistent batch read of the names a task does not hold in its 5-minute cache, so a rename shows within 5 minutes.',
         },
         {
           from: 'api',
@@ -897,7 +905,7 @@ export const fitnessTracking: Design = {
           from: 'api',
           to: 'acts',
           label: 'BatchGetItem 20 rows, eventually consistent',
-          note: 'Cards that are deleted or only me are dropped, and so are followers-only cards whose author Ben no longer follows, checked in the follows table for those authors only. Each path is cut at the zones copied onto its row.',
+          note: 'Cards that are deleted or only me are dropped, and so are followers-only cards whose author Ben no longer follows, checked in the follows table for those authors only. Each path is cut at the zones copied onto its row. The authors’ names are a second batch read, of the athlete table, through the same 5-minute cache as on a board.',
         },
       ],
     },
@@ -1045,7 +1053,8 @@ export const fitnessTracking: Design = {
         {
           from: 'runner',
           to: 'export',
-          label: 'read the export of the activity table: the last 30 days, 300 million rows',
+          label:
+            'read a table export of the activity table and keep the last 30 days, 300 million rows',
           note: 'An export to S3 reads no table capacity and needs point-in-time recovery, which the table has on.',
         },
         {
@@ -1139,7 +1148,7 @@ export const fitnessTracking: Design = {
           from: 'm',
           to: 'm',
           label: 'at most 60 tasks',
-          note: 'The cap holds effort writes at about 19,200 units a second at full CPU, inside the 20,000 the efforts table is warmed for. A surge beyond about 1,200 activities a second, the cap at full CPU, grows the queue and makes boards late instead of throttling the tables; the activity table then takes at most about 28,400 write units, under its 30,000.',
+          note: 'The cap holds effort writes at about 19,200 units a second at full CPU, inside the 20,000 the efforts table is warmed for. A surge beyond about 1,200 activities a second, the cap at full CPU, grows the queue and makes boards late instead of throttling the efforts table. At twice the upload peak the activity table takes about 28,400 write units, under its 30,000; the API’s own 6 units per upload are not capped, so from about 1,560 uploads a second the table passes its warmed level and relies on on-demand scaling, with creates throttled and retried by the phones until it does.',
         },
       ],
     },
@@ -1270,7 +1279,7 @@ export const fitnessTracking: Design = {
         },
         {
           name: 'The table’s stream and a dispatcher',
-          pros: 'Every committed change, once and in order per item for 24 hours; the commit is the only step.',
+          pros: 'Every committed change is in the stream, in order per item, for 24 hours, and reaches the dispatcher at least once; the commit is the only step.',
           cons: 'A function to run, and records that wait more than 24 hours are gone.',
         },
       ],
@@ -1316,7 +1325,7 @@ export const fitnessTracking: Design = {
         {
           name: 'Recompute from the efforts, write conditional on seq',
           pros: 'Adds, repeats, crops and deletes are one operation, and concurrent activities converge.',
-          cons: 'Two strongly consistent reads per segment, and a retry when two activities race.',
+          cons: 'A strongly consistent read and a query per segment, the query growing with the athlete’s efforts there, and a retry when two activities race.',
         },
       ],
       choice:
@@ -1377,11 +1386,11 @@ export const fitnessTracking: Design = {
         {
           name: 'Queues with scaling workers, caches and caps',
           pros: 'Peaks become backlog, popular cells are read from memory, and a cap keeps worker load inside what the tables are warmed for.',
-          cons: 'Above the cap, boards run late instead of fast.',
+          cons: 'Above the cap, boards run late instead of fast, and the API’s own writes are not capped.',
         },
       ],
       choice:
-        'Queues and caps. The processor runs at most 300 at once and needs 105 at peak; the matcher scales from 9 to at most 60 tasks, which keeps effort writes under the table’s warmed 20,000 units a second. Each matcher task caches cells for 10 minutes and paths for an hour, so a park full of Sunday runners is read once per task. A hot board is one key in one shard of the sorted-set store, and reads of it are bounded by the API fleet; a hot best row takes a few writes a second, far under a partition’s 1,000.',
+        'Queues and caps. The processor runs at most 300 at once and needs 105 at peak; the matcher scales from 9 to at most 60 tasks, which keeps effort writes under the table’s warmed 20,000 units a second. The API’s creates are not capped, so the activity table stays under its warmed 30,000 up to about 1,560 uploads a second, 2.2 times the peak; above that it relies on on-demand scaling and the phones’ retries. Each matcher task caches cells for 10 minutes and paths for an hour, so a park full of Sunday runners is read once per task. A hot board is one key in one shard of the sorted-set store, and reads of it are bounded by the API fleet; a hot segment’s bests, which share one partition key, take a few writes a second, far under a partition’s 1,000.',
     },
     {
       question: 'How do activities reach followers’ feeds?',
@@ -1403,7 +1412,7 @@ export const fitnessTracking: Design = {
         },
       ],
       choice:
-        'Push to the lists that exist. A list lives 30 days after its reader last opened the feed, so fan-out skips inactive followers in one cheap command, and a million-follower author costs about 20 seconds. Lists hold keys only; pages read the rows and drop deleted or hidden activities, so privacy never depends on cleaning a list. The pull path for very large authors is left for 10x.',
+        'Push to the lists that exist. A list lives 30 days after its reader last opened the feed, so fan-out skips inactive followers in one cheap command, and a million-follower author costs about 20 seconds. Lists hold keys only; pages read the rows and drop deleted or hidden activities, so privacy never depends on cleaning a list. An unfollow removes nothing from a list: the page drops that author’s followers-only cards, public ones stay until they age out of the newest 100, and a new follow adds only activities processed after it. The pull path for very large authors is left for 10x.',
     },
     {
       question: 'How is history matched again when the matcher changes?',
@@ -1460,12 +1469,12 @@ export const fitnessTracking: Design = {
       {
         property: 'Removals',
         promise:
-          'A delete or a change to followers or only me hides the activity on its page at the next request; a new privacy zone cuts its map once the zone job reaches the row, within seconds; and for all of these and a flag, its efforts leave the boards within 5 minutes for 99% of changes over 28 days. A deploy does not drop the job of a newer edit: an older task hands it back rather than deleting it unless the newer run has finished, matchedSeq equal to editSeq and matchedVersion to matcherVersion. A crash in between leaves the efforts marked on the row, so the work resumes from them.',
+          'A delete or a change to followers or only me hides the activity on its page at the next request; a new privacy zone cuts its map once the zone job reaches the row, normally within seconds; and for all of these and a flag, its efforts leave the boards within 5 minutes for 99% of changes over 28 days. A deploy does not drop the job of a newer edit: an older task hands it back rather than deleting it unless the newer run has finished, matchedSeq equal to editSeq and matchedVersion to matcherVersion. A crash in between leaves the efforts marked on the row, so the work resumes from them.',
       },
       {
         property: 'Feed',
         promise:
-          'A processed activity is added at least once to the list of every follower who opened the feed in the last 30 days, made harmless by the member being the activity’s key. Every page reads each card’s row and drops it when it is deleted or no longer visible to the reader.',
+          'The fan-out writes a processed activity at least once to the list of every follower who opened the feed in the last 30 days, made harmless by the member being the activity’s key; the two ways an entry can still be missing, a cache failover and a list being rebuilt, are listed below. Every page reads each card’s row and drops it when it is deleted or no longer visible to the reader.',
       },
       {
         property: 'Privacy zones',
@@ -1474,7 +1483,7 @@ export const fitnessTracking: Design = {
       },
     ],
     assumes: [
-      'DynamoDB applies a conditional write or a transaction atomically, a strongly consistent read or query returns every write committed before it, and its streams hold each committed change once, in order per item, for 24 hours.',
+      'DynamoDB applies a conditional write or a transaction atomically, a strongly consistent read or query returns every write committed before it, and its streams hold each committed change once, in order per item, for 24 hours, and deliver it to a consumer at least once.',
       'S3 checks the checksum of a PUT or a part before storing it, and returns a stored object to every read that starts after its PUT succeeded.',
       'MemoryDB acknowledges a write only after it is in its multi-zone transaction log, and a failover promotes a replica that has every acknowledged write.',
       'The phone keeps an activity until it sees the 200 of complete, and its random ids do not repeat for one athlete.',
@@ -1482,8 +1491,9 @@ export const fitnessTracking: Design = {
       'Worker clocks agree within a second. changedAt and the lag counts use them; the order of efforts uses the start times recorded on the phone.',
     ],
     doesNotGuarantee: [
-      'An activity that was never confirmed. If the phone is lost or the app removed before complete answers 200, the activity is lost; a file uploaded without a complete call stays in storage, and its row expires after 7 days.',
+      'An activity that was never confirmed. If the phone is lost or the app removed before complete answers 200, the activity is lost; a file uploaded without a complete call stays in storage until its row expires, 7 days later plus the days TTL can take, and is deleted then.',
       'Feed cards at the instant of a delete. Pages read rows eventually consistently, so a card can show for a moment; opening it is a strongly consistent read and answers 404.',
+      'Maps cut at the instant of a zone change. Until the zone job reaches a row, others see its map under the old zones: normally seconds, and as long as an outage of the dispatcher or the processor lasts.',
       'Boards at once. New efforts and removals reach them within the objective, not with the click.',
       'Every feed entry. Replication in the feed cache is asynchronous, so a failover can drop entries written just before it, and a reader whose expired list is being rebuilt can miss an activity processed during the rebuild. The activity stays on its author’s profile.',
       'Feed lists beyond the newest 100 entries. Older activities are on each athlete’s profile.',
@@ -1491,7 +1501,8 @@ export const fitnessTracking: Design = {
       'Consistent boards during a history run. Until it ends, some efforts come from the old matcher version and some from the new.',
       'Catching every cheat. The checks stop impossible speeds, not a plausible effort with help; moderation handles reports.',
       'Stats and efforts for a file that every attempt fails on. After about 24 hours of retries the job waits in a dead-letter queue, and the activity shows as not processed until a fix and a redrive.',
-      'Board freshness above about 1,200 activities a second, or at peak after the loss of a second zone. The matcher stops at 60 tasks, and the queue grows instead of the table load.',
+      'Board freshness above about 1,200 activities a second, or at peak after the loss of a second zone. The matcher stops at 60 tasks, and the queue grows instead of the efforts table’s load.',
+      'Activity table writes inside the warmed level above about 1,560 uploads a second. The API’s creates are not capped, so beyond 2.2 times the planned peak the table relies on on-demand scaling, and creates are throttled and retried by the phones until it has scaled.',
       'Order between two athletes with the same elapsed time and the same start, to within a fraction of a second: the sorted set then orders them by athlete id.',
       'Stats recomputed for history. History runs repeat matching; stats keep the cleaning version they were computed with.',
     ],
@@ -1526,7 +1537,7 @@ export const fitnessTracking: Design = {
       detection:
         'Dispatcher behind from IteratorAge within minutes; Stats late soon after, from missing processor counts.',
       recovery:
-        'Roll back; the dispatcher drains the stream in order and repeats are harmless. If records expired, the reprocess runner finds, in a table export, the activities whose processedSeq is behind editSeq or matchedSeq behind processedSeq, and sends their jobs, plus a fan-out job for every activity whose processedAt falls in the hours the stream lost; it also sends a zone job for every athlete whose zonesAppliedSeq is behind zonesSeq, and the job takes the old zones from each activity’s own copy.',
+        'Roll back; the dispatcher drains the stream in order and repeats are harmless. If records expired, the reprocess runner finds, in a table export, the activities whose processedSeq is behind editSeq or matchedSeq behind processedSeq, and sends their jobs, plus a fan-out job for every activity whose processedAt falls in the hours the stream lost; it also sends a zone job for every athlete whose zonesAppliedSeq is behind zonesSeq, and the job takes the old zones from each activity’s own copy. TTL delete records lost with the stream would leave the files of abandoned uploads in the bucket, so the runner also compares an S3 Inventory report with the export and, for each object under raw/ older than 14 days with no row, runs the dispatcher’s cleanup under an expired row.',
     },
     {
       scenario:
@@ -1578,12 +1589,12 @@ export const fitnessTracking: Design = {
         'Nothing to replay: later activities fill the lists. Pages read rows, so no deleted or hidden activity can come back through a lost removal.',
     },
     {
-      scenario: 'A weekend surge at twice the planned peak.',
+      scenario: 'A weekend surge at twice the planned upload peak, with reads as planned.',
       impact:
         'The processor rises toward its 300 and keeps up. The matcher reaches its 60 tasks at about 1,200 a second; the match queue grows by about 200 jobs a second, and boards run minutes late.',
       detection: 'Boards late, and the live match queue’s age.',
       recovery:
-        'The queue drains once the surge passes. Table load stayed inside the warmed levels the whole time: activity table writes peak near 28,400 units a second (1,400 × 6 at the API, 1,400 × 4 at the processor, 1,200 × 12 at the matcher’s cap) against 30,000, and effort writes at 19,200 against 20,000.',
+        'The queue drains once the surge passes. Table load stayed inside the warmed levels the whole time: activity table writes peak near 28,400 units a second (1,400 × 6 at the API, 1,400 × 4 at the processor, 1,200 × 12 at the matcher’s cap) against 30,000, effort writes at 19,200 against 20,000, and effort reads near 60,600 (1,200 × 8 × 5 for the recomputes plus 12,600 for activity pages) against 80,000.',
     },
     {
       scenario: 'An Availability Zone is lost at peak.',
@@ -1606,12 +1617,12 @@ export const fitnessTracking: Design = {
     assumptions: [
       '100 million athletes, 20 million active a day, 40 million in a month. 10 million activities a day; the weekend morning peak is 6 times the average.',
       'An activity is about 50 minutes at a point a second, about 3,000 points; its compressed file averages 60 KB. 99.5% are under 5 MiB; the API accepts up to 50 MB.',
-      'An activity touches about 8 segments, crosses about 20 cells of 1 km and keeps about 10 candidates after the gates. 40% of efforts change the athlete’s best.',
+      'An activity touches about 8 segments, crosses about 20 cells of 1 km and keeps about 10 candidates after the gates. 40% of efforts change the athlete’s best: a deliberately high planning figure for the write load, since with about 100 efforts per pair after five years the real share is far lower.',
       'An uploading author has about 100 followers on average, 40% of whom have a live feed list; readers who open the feed follow about 150, more than the average athlete, many of whom follow few. The largest author has a million followers.',
       'Reads: 20 million athletes × 15 a day, 3 times the average at peak; 30% feed pages, 30% activity pages, 15% leaderboards, 10% profile pages listing 20 activities, the rest segment pages of a small read or two. About 300,000 readers a day come back after their feed list expired.',
       '20 million segments, about 22 million cell entries, 25 million planned with a margin; 1.5 billion pairs of segment and athlete with a best after five years.',
       'Edits and deletes: about 4% of activities, about 5 a second.',
-      'Planning figures, to confirm with a load test: 500 requests a second per API task of 1 vCPU; 150 ms per job for the processor at 1,769 MB; 100 ms of CPU per activity for the matcher, 20 a second per task of 2 vCPU at full CPU; 50 ms per average fan-out job; 80% cell-cache hits at peak; about 100 bytes per sorted-set entry with its seq, members being 8-byte binary athlete ids, and about 60 bytes per feed entry with a 24-byte binary key of athlete and activity.',
+      'Planning figures, to confirm with a load test: 500 requests a second per API task of 1 vCPU; 150 ms per job for the processor at 1,769 MB; 100 ms of CPU per activity for the matcher, 20 a second per task of 2 vCPU at full CPU; 50 ms per average fan-out job; 80% cell-cache hits at peak; 70% name-cache hits on board pages and none counted on feed cards and activity pages; about 150 bytes per sorted-set entry together with its entry in the seq hash, members being 8-byte binary athlete ids, and about 60 bytes per feed entry with a 24-byte binary key of athlete and activity.',
     ],
     estimates: [
       {
@@ -1642,17 +1653,29 @@ export const fitnessTracking: Design = {
       {
         label: 'Activity table writes',
         value: 'about 15,400 units a second at peak, 51% of warmed',
-        math: 'Per activity: create transaction 2, its local index entry 2, received 1, processor 3 (3 KB after), matcher transaction 3 × 2 = 6, matcher final 3: 17, and planned as if each of the 4 later writes also rewrote the 1 KB index entry, 5 more units with the transaction’s double cost: 22. 700 × 22 = 15,400, warmed to 30,000. Of the 22, about 6 come from the API, 4 from the processor and 12 from the matcher, so a surge at twice the peak writes at most 1,400 × 6 + 1,400 × 4 + 1,200 × 12 (the matcher’s cap) ≈ 28,400, still under 30,000. The create’s ConditionCheck adds 2 units on the athlete table: 1,400/s.',
+        math: 'Per activity: create transaction 2, its local index entry 2, received 1, processor 3 (3 KB after), matcher transaction 3 × 2 = 6, matcher final 3: 17, and planned as if each of the 4 later writes also rewrote the 1 KB index entry, 5 more units with the transaction’s double cost: 22. 700 × 22 = 15,400, warmed to 30,000. Of the 22, about 6 come from the API, 4 from the processor and 12 from the matcher, so a surge at twice the upload peak writes at most 1,400 × 6 + 1,400 × 4 + 1,200 × 12 (the matcher’s cap) ≈ 28,400, still under 30,000; the API’s 6 are not capped, so the table passes 30,000 at about 1,560 uploads a second (10 × 1,560 + 14,400). The create’s ConditionCheck adds 2 units on the athlete table: 1,400/s.',
       },
       {
         label: 'Activity table reads',
         value: 'about 49,000 units a second at peak, 61% of warmed',
-        math: 'Feed cards 3,150 pages × 20 × 0.5 = 31,500; activity pages 3,150 × 1 (strongly consistent, under 4 KB) = 3,150; profile pages 1,050 × (0.5 for the index query + 20 × 0.5) ≈ 11,000; feed rebuilds 300,000 a day × up to 200 index queries × 0.5, about 1,000 at peak; processor, matcher and fan-out 3 × 700 = 2,100. ≈ 48,750, warmed to 80,000 with the per-table read quota raised from 40,000 to 100,000.',
+        math: 'Feed cards 3,150 pages × 20 × 0.5 = 31,500; activity pages 3,150 × 1 (strongly consistent, under 4 KB for a typical activity) = 3,150; profile pages 1,050 × (0.5 for the index query + 20 × 0.5) ≈ 11,000; feed rebuilds 300,000 a day × up to 200 index queries × 0.5, about 1,000 at peak; processor, matcher and fan-out 3 × 700 = 2,100. ≈ 48,750, warmed to 80,000 with the per-table read quota raised from 40,000 to 100,000.',
+      },
+      {
+        label: 'Athlete table reads',
+        value:
+          'about 46,000 units a second at peak, 58% of warmed; about 73,700 with every cache cold',
+        math: 'Names, at 0.5 units each, eventually consistent: feed cards 3,150 pages × 20 × 0.5 = 31,500 and activity pages 3,150 × 0.5 = 1,575, both planned as if no name came from the cache; board pages 1,575 × 50 × 0.5 = 39,375 uncached, about 11,800 at 70% hits. Profile pages 1,050 × 0.5 = 525; the create’s read of the zones, 700 × 1 = 700. ≈ 46,100. All cold: 31,500 + 1,575 + 39,375 + 525 + 700 ≈ 73,700, under the 80,000 the table is warmed to, with its read quota raised from 40,000 to 100,000.',
       },
       {
         label: 'Processor',
         value: 'about 105 running at peak, 35% of its 300',
         math: '700/s × 0.15 s = 105. At 300 it clears 2,000/s.',
+      },
+      {
+        label: 'Dispatcher',
+        value:
+          'about 3,500 stream records a second at peak, about a quarter of what its shards clear',
+        math: '700 × 5 writes per activity (create, received, processor, matcher claim, matcher final) = 3,500 records, which produce 3 jobs per activity, 2,100 sends a second. A table warmed to 30,000 writes has at least 30 partitions at 1,000 units each, and about one stream shard per partition: about 120 records a second per shard. Planned at 0.2 s per batch of 100, with its sends in batches of 10, a shard clears 500 a second. That is the first day: partitions also split by size, at about 10 GB each, so after five years the 55 TB of rows sit in thousands of partitions and shards, each with a record or two a second at most, and the work becomes up to 3,500 batches a second of a record or two, about 50 ms each, about 175 running at once. The dispatcher is planned at a concurrency of 200.',
       },
       {
         label: 'Matcher fleet',
@@ -1676,23 +1699,33 @@ export const fitnessTracking: Design = {
       },
       {
         label: 'Best recomputes',
-        value: '5,600 a second at peak: 11,200 read units, 2,240 writes',
-        math: '700 × 8 pairs; each reads the best (1 unit) and the athlete’s efforts on the segment (1 unit for a few items, up to about 100 for a daily commuter’s years). 40% × 5,600 = 2,240 writes. Activity pages also read their efforts by key: 3,150 × 8 × 0.5 = 12,600 units, so the efforts table serves about 18,200 read units a second at peak, warmed to 30,000.',
+        value: '5,600 a second at peak: about 33,600 read units, 2,240 writes',
+        math: '700 × 8 pairs; each reads the best (1 unit, on the bests table) and queries the athlete’s efforts on the segment. After five years there are about 146 billion efforts (10M × 8 × 365 × 5) over 1.5 billion pairs, about 100 per pair, 20 KB, 5 units strongly consistent: 5,600 × 6 = 33,600, of which 28,000 on the efforts table. 40% × 5,600 = 2,240 writes. Activity pages also read their efforts by key: 3,150 × 8 × 0.5 = 12,600 units, so the efforts table serves about 40,600 read units a second at peak, 51% of the 80,000 it is warmed to, with its read quota raised from 40,000 to 100,000. The margin is wide on purpose: the pairs recomputed most often are the ones with the most efforts, and a daily commuter’s pair reaches about 2,500 efforts in five years, 500 KB and about 125 units a query.',
+      },
+      {
+        label: 'Table storage',
+        value: 'about 55 TB of activity rows and 29 TB of efforts after five years',
+        math: 'Activity rows 18.3B × 3 KB ≈ 55 TB; efforts 146B × 200 B ≈ 29 TB; bests 1.5B × 100 B = 150 GB.',
       },
       {
         label: 'Leaderboard memory',
-        value: 'about 150 GB',
-        math: '1.5B pairs × about 100 B ≈ 140 GiB. MemoryDB does not publish node memory, so it is planned like the feed cache, at 52.82 GiB a node less a 25% reserve: 6 shards of db.r7g.2xlarge × 39.6 ≈ 238 GiB, about 59%, to confirm against the node’s real maxmemory.',
+        value: 'about 225 GB',
+        math: '1.5B pairs × about 150 B = 225 GB ≈ 210 GiB. MemoryDB lists maxmemory per node type, about 52.8 GiB for db.r7g.2xlarge, for data and other uses; keeping a quarter of it free as headroom leaves about 39.6 GiB a node: 9 shards × 39.6 ≈ 356 GiB, about 59%. That is about 44% of maxmemory, which is what DatabaseMemoryUsagePercentage reads, so Memory high opens its ticket at 75%, when the headroom starts to be used.',
       },
       {
         label: 'Sorted-set commands',
         value: 'about 30,000 a second at peak',
-        math: 'Applies 2,240 + board views 1,575 × 2 + ranks on activity pages 3,150 × 8 = 25,200 ≈ 30,500, about 5,000 per shard.',
+        math: 'Applies 2,240 + board views 1,575 × 2 + ranks on activity pages, one ZRANK of the athlete per segment, 3,150 × 8 = 25,200 ≈ 30,500, about 3,400 per shard.',
       },
       {
         label: 'Feed fan-out',
         value: '70,000 list commands a second at peak; 35 functions',
         math: '700 × 100 followers. 700 × 0.05 s = 35 of the 100 allowed. Largest author: 1M ÷ 5,000 = 200 pages × about 0.1 s ≈ 20 s.',
+      },
+      {
+        label: 'Follows reads',
+        value: 'about 9,400 units a second at peak, 47% of warmed',
+        math: 'Fan-out: 700 queries of about 100 followers at about 60 B, 6 KB, 1 unit eventually consistent = 700. Board views, counted as if every one were a friends board: 1,575 × 150 follows from the index by follower, 9 KB, 1.5 units ≈ 2,400. Feed pages, planned at 4 followers-only cards of 20 to check: 3,150 × 4 × 0.5 = 6,300. ≈ 9,400, warmed to 20,000.',
       },
       {
         label: 'Feed memory',
@@ -1716,12 +1749,12 @@ export const fitnessTracking: Design = {
       },
     ],
     implications: [
-      'Reads drive the tables: feed cards alone are 31,500 of the activity table’s 49,000 read units at peak, which is why rows stay at about 3 KB and the read quota is raised.',
-      'Uploads drive the workers, and the queues turn a weekend peak into seconds of backlog. Caps on the processor and the matcher keep table writes inside their warmed levels even in a surge above the plan.',
+      'Reads drive the tables: feed cards alone are 31,500 of the activity table’s 49,000 read units at peak, and as many again on the athlete table for their authors’ names, which is why rows stay at about 3 KB and both read quotas are raised.',
+      'Uploads drive the workers, and the queues turn a weekend peak into seconds of backlog. Caps on the processor and the matcher bound the workers’ writes: the efforts table never passes 19,200 units, and the activity table stays under its warmed 30,000 up to about 2.2 times the planned upload peak, after which the API’s uncapped creates are what exceed it.',
       'Each upload is about 100 feed list commands, 8 effort writes and 8 recomputes: fan-out, not matching, is the largest write load, and it lands in memory, not in a table.',
       'The API is 36 tasks where 24 carry the peak, so a zone can go. Deploys start new tasks before stopping old ones: minimum healthy 100% and maximum 150%, 18 new tasks at a time. A task is ready at its first passing health check, because it loads nothing, so a deploy never lowers capacity.',
       'The matcher deploys at maximum 100% and minimum healthy 67%, so a deploy never runs more than the 60 tasks the write cap allows: at peak it stops 19 of 58, keeping the 39 that minimum healthy rounds up to, which clear 780 a second as after a lost zone, and starts their replacements. New tasks start with empty caches, and the cell table is warmed for a whole fleet of cold caches, 14,000 of 20,000 reads.',
-      'Lambda functions are regional and lose nothing with a zone. Their reserved concurrency, 300 for the processor and 100 for the fan-out, plus the stream functions, fit inside the default 1,000 a Region.',
+      'Lambda functions are regional and lose nothing with a zone. Their reserved concurrency, 300 for the processor and 100 for the fan-out, plus about 200 planned for the dispatcher and a few dozen for the board applier, fit inside the default 1,000 a Region.',
     ],
   },
   infrastructure: {
@@ -1756,15 +1789,15 @@ export const fitnessTracking: Design = {
       {
         part: 'Athletes and follows',
         service:
-          'Amazon DynamoDB, on-demand: athletes with a stream, and follows keyed by followee and follower with a global secondary index by follower',
-        why: 'The athlete row holds the zones and zonesSeq that every creation checks; its stream starts the zone jobs. Follows serve the fan-out (by followee) and friends boards and feed checks (by follower).',
+          'Amazon DynamoDB, on-demand: athletes with a stream, warmed to 80,000 reads a second with the table’s read quota raised to 100,000, and follows keyed by followee and follower with a global secondary index by follower, warmed to 20,000 reads a second',
+        why: 'The athlete row holds the zones and zonesSeq that every creation checks; its stream starts the zone jobs. It also gives the names on feed cards, activity pages and boards, the largest read load after the activity rows, sized for every name cache cold. Follows serve the fan-out (by followee) and friends boards and feed checks (by follower).',
         watch: 'ThrottledRequests, ConsumedReadCapacityUnits and ConsumedWriteCapacityUnits.',
       },
       {
         part: 'Dispatcher',
         service:
           'AWS Lambda with DynamoDB Streams event source mappings on the activity and athlete tables: batch size 100, retries until records expire, and an Amazon SQS skipped-records queue',
-        why: 'Compares old and new images and sends process, zone, match and fan-out jobs. It skips a record that throws twice by writing its key to the skipped-records queue, only when it is the only failing record of its batch; otherwise the batch fails and the shard waits.',
+        why: 'Compares old and new images and sends process, zone, match and fan-out jobs. It tries a record that throws a second time inside the same invocation, so no count of tries is kept between invocations, and then skips it by writing its key to the skipped-records queue, only when it is the only failing record of its batch; otherwise the batch fails and the shard waits. For an uploading row that TTL removed it cleans up the file: it puts the row back in state expired, only if no row exists or the row is already expired, deletes raw/{athleteId}/{activityId}, and then deletes the row if it is still expired. While that row exists the API answers 503 to a create or a complete, so the cleanup cannot delete a file that a new upload under the same id has confirmed; a cleanup that is interrupted is repeated when the stream delivers the record again.',
         watch: 'IteratorAge, Errors, Duration, Throttles and ConcurrentExecutions.',
       },
       {
@@ -1801,7 +1834,7 @@ export const fitnessTracking: Design = {
       {
         part: 'Efforts and bests',
         service:
-          'Amazon DynamoDB, on-demand: efforts keyed by segmentId#athleteId and effortId, warmed to 20,000 writes and 30,000 reads a second; bests keyed by segmentId and athleteId, with a stream of new images and point-in-time recovery on for its exports',
+          'Amazon DynamoDB, on-demand: efforts keyed by segmentId#athleteId and effortId, warmed to 20,000 writes and 80,000 reads a second with the table’s read quota raised to 100,000; bests keyed by segmentId and athleteId, with a stream of new images and point-in-time recovery on for its exports',
         why: 'Efforts of one athlete on one segment share a partition key, so a strongly consistent query returns them all for the recompute. Bests are the truth of every board and their stream feeds the applier.',
         watch:
           'WriteThrottleEvents, ReadThrottleEvents, ConsumedWriteCapacityUnits, ConditionalCheckFailedRequests, TransactionConflict and WriteKeyRangeThroughputThrottleEvents.',
@@ -1816,7 +1849,7 @@ export const fitnessTracking: Design = {
       {
         part: 'Leaderboards',
         service:
-          'Amazon MemoryDB, 6 shards of db.r7g.2xlarge with one replica each, across zones; keys b:{segmentId} (sorted set) and s:{segmentId} (seq hash)',
+          'Amazon MemoryDB, 9 shards of db.r7g.2xlarge with one replica each, across zones; keys b:{segmentId} (sorted set) and s:{segmentId} (seq hash)',
         why: 'Ranks, pages and ZMSCORE for friends boards in milliseconds, with writes acknowledged after a multi-zone log, so a failover keeps every applied change. The braces put a segment’s two keys in one slot, which a script needs.',
         watch:
           'EngineCPUUtilization, DatabaseMemoryUsagePercentage, CurrConnections and EvalBasedCmds per node.',
@@ -1848,7 +1881,7 @@ export const fitnessTracking: Design = {
         part: 'Security',
         service:
           'AWS WAF on the load balancer, IAM roles per part, encryption at rest with AWS KMS keys for the tables and S3 managed keys for the bucket, AWS CloudTrail',
-        why: 'Presigned URLs allow one object key and one checksum for an hour, and only the API signs them. Only the processor deletes raw files, only the matcher writes efforts and bests, and only the applier writes the sorted sets.',
+        why: 'Presigned URLs allow one object key and one checksum for an hour, and only the API signs them. Raw files are deleted only by the processor, by the API for an activity that is still uploading, before it removes the row, and by the dispatcher for an upload whose row expired; only the matcher writes efforts and bests, and only the applier writes the sorted sets.',
         watch: 'WAF BlockedRequests per rule, and CloudTrail events for role and key changes.',
       },
       {
@@ -1867,12 +1900,12 @@ export const fitnessTracking: Design = {
       'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A strongly consistent read costs 1 unit per 4 KB, an eventually consistent one half. A new on-demand table sustains 4,000 writes and 12,000 reads a second, so the busy tables are warmed; the default on-demand quota is 40,000 read and 40,000 write units a second per table, adjustable.',
       'TransactWriteItems takes up to 100 actions over tables of one account and Region, no two on the same item, up to 4 MB in all. Every action, ConditionCheck included, costs two writes per KB, even when the transaction is cancelled. That is why an effort transaction holds at most 99 efforts and the row update.',
       'A local secondary index is created with its table and cannot be added later; it can be read strongly or eventually consistently, a table may have five, and with one every partition key value is limited to 10 GB across the table and its local indexes, stored in one partition. A global secondary index is eventually consistent and cannot be read with ConsistentRead; an update that changes neither its keys nor its projected attributes does not write it. The zone job therefore queries the base table by athlete.',
-      'DynamoDB Streams keep records 24 hours, each once and in order per item. An event source mapping retries a failed batch until its records expire by default. ReturnValuesOnConditionCheckFailure returns the item on a failed condition and consumes no read units.',
-      'TTL deletes expired items typically within a few days; such deletes appear in the stream with userIdentity of type Service, which the dispatcher ignores. A row past expiresAt can therefore still be found by a retry, which starts a new upload and moves expiresAt ahead.',
+      'DynamoDB Streams keep records 24 hours; each change appears once in the stream, in order per item, and a consumer still receives it at least once. An event source mapping retries a failed batch until its records expire by default. ReturnValuesOnConditionCheckFailure returns the item on a failed condition and consumes no read units.',
+      'TTL deletes expired items typically within a few days; such deletes appear in the stream with userIdentity of type Service, which is how the dispatcher tells an expired upload, whose file it cleans up, from a delete by the API. A row past expiresAt can therefore still be found by a retry, which starts a new upload and moves expiresAt ahead.',
       'An SQS message is at most 1 MiB; jobs are under 1 KB. Visibility can be set per message with ChangeMessageVisibility, up to 12 hours from the first receive. A redrive policy moves a message after 1 to 1,000 receives, and a dead-letter message keeps its first enqueue time.',
       'ApproximateAgeOfOldestMessage leaves out a message received three or more times without being deleted, so a queue’s age goes blind to retrying jobs; Jobs failing and the late counts cover them, and dead-letter queues are watched by visible messages. SQS metrics come once a minute, and an idle queue can take up to 15 minutes to report again.',
       'Lambda allows 1,000 concurrent executions a Region by default, adjustable. An SQS event source mapping’s maximum concurrency is between 2 and 1,000, and the queue’s visibility timeout must be at least the function’s timeout. A function gets one vCPU at 1,769 MB, and a timeout of up to 30 minutes.',
-      'MemoryDB stores a write in a Multi-AZ transaction log before acknowledging it, fails over to a consistent replica, and its replicas are eventually consistent. Its metrics are per node.',
+      'MemoryDB stores a write in a Multi-AZ transaction log before acknowledging it, fails over to a consistent replica, and its replicas are eventually consistent. It lists a maxmemory per node type, about 52.8 GiB for db.r7g.2xlarge, and DatabaseMemoryUsagePercentage is used memory over that maxmemory; it has no reserved-memory setting, so the quarter kept free here is a planning margin. Its metrics are per node.',
       'ElastiCache sets aside reserved-memory-percent, 25% by default, of each node’s memory for non-data use; maxmemory is the rest, and DatabaseMemoryUsagePercentage is measured against it. ElastiCache metrics are per node; EngineCPUUtilization is the one to watch on nodes with more than 2 vCPUs. Replication to replicas is asynchronous, so a failover can lose the last writes, and failover events are delivered through SNS.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero, and RequestCount counts only requests for which a target was chosen. That is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator. With registered targets that are all unhealthy, the load balancer routes to them anyway, so those 502s are counted in RequestCount too.',
       'ECS maximumPercent counts running, pending and stopping tasks and rounds down, and minimumHealthyPercent rounds up. Fargate tasks of 2 vCPU take 4 to 16 GB.',
@@ -1927,7 +1960,7 @@ export const fitnessTracking: Design = {
       metric:
         'Custom, from the processor: StatsLate / StatsReady above 5% in 2 of the last 3 5-minute windows, or above 0.5% over a 6-hour period, missing data counted as breaching; or SQS ApproximateAgeOfOldestMessage on the process queue above 120 s for 5 consecutive 1-minute periods, missing data not breaching',
       meaning:
-        'Stats come late: the processor is throttled, at its cap, or failing. The slow clause keeps every 6-hour period at or under 0.5%, half the 1% the objective allows. The queue clause, at 120 s so that a job on its first 60-second retry does not trip it, is the independent signal when the processor stops: the queue publishes it, and jobs nobody takes keep it reporting. It returns to OK once every clause is under its threshold.',
+        'Stats come late: the processor is throttled, at its cap, or failing. The slow clause keeps every 6-hour period at or under 0.5%, half the 1% the objective allows. The queue clause, at 120 s so that a job on its first 60-second retry does not trip it, is the independent signal when the processor stops, and a job on its second retry, between 120 and 180 s old until its third receive hides it from the metric, could hold it for 5 periods only if twice-failed jobs arrived every minute, which Jobs failing shows first: the queue publishes it, and jobs nobody takes keep it reporting. It returns to OK once every clause is under its threshold.',
     },
     {
       name: 'Feed late',
@@ -1974,9 +2007,9 @@ export const fitnessTracking: Design = {
     {
       name: 'Tables throttled',
       metric:
-        'DynamoDB ReadThrottleEvents and WriteThrottleEvents on the activity, efforts, bests and segment cell tables, each read as FILL(metric, 0) through metric math and combined with MAX, above 0 in 3 of 5 1-minute periods',
+        'DynamoDB ReadThrottleEvents and WriteThrottleEvents on the activity, athlete, efforts, bests and segment cell tables, each read as FILL(metric, 0) through metric math and combined with MAX, above 0 in 3 of 5 1-minute periods',
       meaning:
-        'A table passed its warmed level or a partition its limit, usually a surge above the plan or every matcher cache cold at once. Workers retry with their delays, so this shows as late work rather than errors. It returns to OK when a few minutes pass without throttles.',
+        'A table passed its warmed level or a partition its limit, usually a surge above the plan or every matcher or name cache cold at once. Workers retry with their delays, so this shows as late work rather than errors. It returns to OK when a few minutes pass without throttles.',
     },
     {
       name: 'Memory high',
@@ -1990,12 +2023,13 @@ export const fitnessTracking: Design = {
     mvp: 'One API and one worker fleet: uploads under the phone’s id straight to storage with a checksum, a process job from the table’s stream, cleaning, the cell index with gates and the path check, efforts and bests in tables, and leaderboards read from the bests through an index ordered by time. Present from day one because they are hard to add once data exists: the athlete and phone id as the key, raw files never changed, editSeq with conditional writes, deterministic effort ids and bests recomputed from efforts. Left out at first: multipart resume, the sorted sets, the feed lists (a feed pulled at read for a small user base), the matcher caches, the history runner and zone jobs.',
     atScale: [
       'At 10x uploads, 7,000 a second at peak: the activity and efforts tables need about 154,000 and 112,000 write units a second, so their quotas and warm throughput are raised; the matcher fleet grows to about 580 tasks and its cap with it.',
-      'At 10x readers, feed cards would need about 315,000 read units a second. Cards move into a cache keyed by activity and editSeq, so an edit is a new key, never a stale value, and the row read shrinks to a check of editSeq.',
+      'At 10x readers, feed cards would need about 315,000 read units a second. Cards move into a cache keyed by activity and editSeq, so an edit is a new key, never a stale value, and the row read shrinks to a check of editSeq; the authors’ names, as many units again, move to a shared cache with the same 5-minute bound.',
       'At 10x followers for large authors, a million-follower fan-out becomes minutes: authors above about 100,000 followers are merged in at read time instead.',
+      'As pairs collect more than five years of efforts, the recompute’s query keeps growing: efforts move to a new table with a local index on elapsed time that holds only ranked efforts, filled by a backfill, so a recompute reads the fastest one and not the whole pair.',
       'At 100x, athletes are homed in several Regions, each with its own pipeline; bests flow to one Region that owns the global boards.',
     ],
     firstBottleneck:
-      'The feed. Each upload is about 100 list commands and each page 20 row reads, 70,000 commands and 31,500 read units a second at peak, and both grow with followers as well as with activities. Matching grows only with uploads.',
+      'The feed. Each upload is about 100 list commands and each page 20 row reads, 70,000 commands and 31,500 read units a second at peak, plus as many again for the authors’ names, and both grow with followers as well as with activities. Matching grows only with uploads, apart from the recompute’s query, which grows slowly with the years of efforts per pair.',
     avoided: [
       'Streaming points live. Worth it only with live tracking for spectators, which is out of scope.',
       'A spatial database for matching. The cell table and the precise check need no shared query engine; worth it for ad hoc geographic queries such as heat maps.',
