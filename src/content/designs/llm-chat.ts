@@ -417,7 +417,7 @@ export const llmChat: Design = {
         metrics: {
           users: '1M',
           requestsPerSecond: '930',
-          p95Latency: '1.5 s',
+          p95Latency: '2.5 s',
           errorRate: '0.01%',
           custom: [
             { label: 'Paid first token p95', value: '1.5 s' },
@@ -552,8 +552,9 @@ export const llmChat: Design = {
         {
           from: 'worker',
           to: 'tables',
-          label: 'UpdateItem status=generating, deadline=now+20 s IF status=queued',
-          note: 'The claim, which also stores an id the worker made up for this receive. One worker can make this write succeed, so one worker ever generates this turn. If it fails, the worker reads the row: the id of this receive means the reply to an earlier try of the same write was lost and it carries on, and anything else means the turn is taken or final. If the turn is already past its 15-second deadline, the worker writes failed with the reason busy. In every case the queue message is deleted right after: from here the row is the record.',
+          label:
+            'UpdateItem status=generating, deadline=now+20 s IF status=queued AND deadline > now',
+          note: 'The claim, which also stores an id the worker made up for this receive. One worker can make this write succeed, so one worker ever generates this turn. If it fails, the worker reads the row: the id of this receive means the reply to an earlier try of the same write was lost and it carries on, and anything else means the turn is taken or final. If the condition failed because the turn is still queued but past its 15-second deadline, the worker writes it as failed with the reason busy, conditional on that status and deadline, and calls no model. In every case the queue message is deleted right after: from here the row is the record.',
         },
         {
           from: 'worker',
@@ -1103,7 +1104,7 @@ export const llmChat: Design = {
         },
       ],
       choice:
-        'Before any answer text is shown, each model call of a turn, the call after a document search included, gets up to three tries on the lane’s model, 0.5 and 1 second apart, each taking its tokens from the task’s bucket again; then one try on the fallback model for paid turns, taken from the paid task’s bucket as well; then the turn is failed with the reason capacity. The fallback spends the free model’s quota, which at the free peak has room for about 10 such turns a second, so it covers a partial or short throttle of the paid model and not its loss at peak: beyond that room the provider throttles free calls and fallback calls alike. After answer text was shown: no retry, and a broken stream is stored as failed with the text so far marked incomplete. While calls fail, tasks hold their slots longer and receive less, so turns wait in the queue. The door does not see that, and the deadline is the bound: a turn not claimed within 15 seconds fails as busy, and clearing its stale message costs a worker one conditional write and no model call. The model is called through an inference profile that spreads requests over several Regions, which adds capacity without any routing of our own.',
+        'Before any answer text is shown, each model call of a turn, the call after a document search included, gets up to three tries on the lane’s model, 0.5 and 1 second apart, each taking its tokens from the task’s bucket again; then one try on the fallback model for paid turns, taken from the paid task’s bucket as well; then the turn is failed with the reason capacity. The fallback spends the free model’s quota, which at the free peak has room for about 10 such turns a second, so it covers a partial or short throttle of the paid model and not its loss at peak: beyond that room the provider throttles free calls and fallback calls alike. After answer text was shown: no retry, and a broken stream is stored as failed with the text so far marked incomplete. While calls fail, tasks hold their slots longer and receive less, so turns wait in the queue. The door does not see that, and the deadline is the bound: a turn not claimed within 15 seconds fails as busy, and clearing its stale message costs a worker a failed claim, a read and at most one conditional write, and no model call. The model is called through an inference profile that spreads requests over several Regions, which adds capacity without any routing of our own.',
     },
     {
       question: 'How do we keep the cost of a turn down with prompt caching?',
