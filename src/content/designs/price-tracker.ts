@@ -6,7 +6,7 @@ export const priceTracker: Design = {
   summary:
     'Watch the prices of 300 million products on outside stores: spend each store’s crawl budget where people are looking and pace every store inside it, claim each fetch with a conditional write, keep history as a list of confirmed changes, confirm a suspicious reading with a second fetch, and fire each alert at most once per drop through a conditional write on the alert and a key per alert and drop.',
   minutes: 14,
-  difficulty: 'Medium',
+  difficulty: 'Hard',
   requirements: {
     functional: [
       'Users track a product by pasting its store link and setting a target price. Everyone who tracks the same store item shares one product, and a user has at most one alert per product.',
@@ -19,7 +19,7 @@ export const priceTracker: Design = {
       '300 million products from about 5,000 stores. 20 million of them are watched, by 50 million alerts from 20 million users; 2 million users are active on a given day.',
       'Refresh by priority: the 1 million most watched products every 15 minutes, the other 19 million watched products every 6 hours, and the 280 million that nobody watches once a week. About 2,500 fetches a second in all.',
       'Politeness: each store has a budget of fetches a second, about 3,000 a second summed over all stores. Every store is paced inside its own budget, backed off when it blocks or fails, and a store in trouble cannot take the fetches of another store.',
-      'Alerts: 99% handed to the notification service within 5 minutes of the confirmed change, over 28 days. A reading that falls by more than half or more than doubles the price, and the first price of a new product, count only after a second reading at least a minute later agrees.',
+      'Alerts: 99% handed to the notification service within 5 minutes of the confirmed change, over 28 days. A reading that falls by more than half or more than doubles the price, the first price of a new product, and a reading that finds the item not for sale count only after a second reading at least a minute later agrees.',
       'At most once per drop: fetches, stream records and jobs can repeat, run late or arrive out of order, and an alert still fires at most once per drop. The hand-off to the notification service is at least once, made harmless by a key of alert and change.',
       'Freshness: 99% of the checks of tier-1 products come within 20 minutes of the previous one, over 28 days.',
       'Tracker API (alerts and charts): 99.9% of requests answered within 300 ms and without a 5xx, over 28 days.',
@@ -39,7 +39,7 @@ export const priceTracker: Design = {
     {
       name: 'Product',
       description:
-        'productId (a hash of the store id and the store’s item id, so the same item from any link is one item), storeId, storeItemId, canonical link, title, currency, price in cents (the last confirmed one, empty until the first is confirmed), status (listed or unavailable), changeSeq (plus 1 on every confirmed change), changedAt and alertCount.',
+        'productId (a hash of the store id and the store’s item id, so the same item from any link is one item), storeId, storeItemId, canonical link, title, currency, price in cents (the last confirmed one, empty until the first is confirmed), status (listed or unavailable), changeSeq (plus 1 on every confirmed change), changedAt (when the reading that confirmed the last change was taken) and alertCount.',
     },
     {
       name: 'Schedule entry',
@@ -49,7 +49,7 @@ export const priceTracker: Design = {
     {
       name: 'Price change',
       description:
-        'productId, observedAt, price and changeSeq. Written only when the confirmed price moves, in the same transaction as the product. Kept five years.',
+        'productId, observedAt, price and changeSeq. Written only when the confirmed price moves, in the same transaction as the product. Kept five years: each row carries an expiry time, and DynamoDB’s time to live deletes it within a few days of that time.',
     },
     {
       name: 'Alert',
@@ -59,7 +59,7 @@ export const priceTracker: Design = {
     {
       name: 'Store',
       description:
-        'storeId, budget in fetches a second, how to fetch (API with a key, or page), link rule, extractor version, the page layout fingerprints it knows, backoffLevel and blockedUntil.',
+        'storeId, budget in fetches a second, how to fetch (API with a key, or page), link rule, extractor version, the page layout fingerprints it knows, backoffLevel, blockedUntil and probeSentAt.',
     },
     {
       name: 'Fetch job',
@@ -95,13 +95,13 @@ export const priceTracker: Design = {
       method: 'GET',
       path: '/alerts',
       description:
-        'The user’s alerts, each with the product’s current price and last checked time.',
+        'The user’s alerts, 25 to a page with a cursor, each with the product’s current price, status and last checked time: a query of the user index for the keys, then one batch read of those alerts, their products and their schedule entries. The user index is eventually consistent, so an alert created or removed a moment ago can be missing from the list, or still in it, for about a second.',
     },
     {
       method: 'GET',
       path: '/products/{id}/history?range=1y',
       description:
-        'The price series for 1m, 1y or 5y, computed from the changes: raw steps up to 3 months, a daily low, high and close for a year, weekly for five years. Cached at the edge for 5 minutes.',
+        'The price series for 1m, 1y or 5y, computed from the changes: raw steps for a month, a daily low, high and close for a year, weekly for five years. Cached at the edge for 5 minutes.',
     },
   ],
   dataFlow: [
@@ -227,7 +227,7 @@ export const priceTracker: Design = {
         narration:
           'Each product has a tier, set at every check from its alert count. The 1 million products with 20 or more alerts are tier 1, due every 15 minutes; the other 19 million watched ones are tier 2, every 6 hours; the 280 million that nobody watches are tier 3, once a week. That is 96 + 76 + 40 = 212 million fetches a day, about 2,500 a second with retries and confirms. Every minute the scheduler reads each store’s entries due by the end of the minute it is planning, in tier order, from an index on store, tier, shard and due time, and claims each one with a conditional write that moves its due time 10 minutes ahead, a lease for the fetch. When a store has more due than its budget, tier 3 waits, not tier 1.',
         tradeoff:
-          'Checking every product on one cycle would give each one a check about every 33 hours, including the ones thousands of people watch. Tiers keep watched prices fresh within the same budget, and the weekly floor costs about 18% of it to keep history useful for anyone who opens an unwatched product. The claim stops two passes from fetching one product twice: only one conditional write can move a given due time, and a claim whose fetch never happens simply runs out.',
+          'Checking every product on one cycle would give each one a check about every 33 hours, including the ones thousands of people watch. Tiers keep watched prices fresh within the same budget, and the weekly floor costs about 18% of the fetches, about 15% of the budget, to keep history useful for anyone who opens an unwatched product. The claim stops two passes from fetching one product twice: only one conditional write can move a given due time, and a claim whose fetch never happens simply runs out.',
         nodes: ['scheduler', 'tables'],
         travel: [['scheduler', 'tables', 'due']],
         short: 'Priority',
@@ -243,7 +243,7 @@ export const priceTracker: Design = {
       {
         title: 'One store blocks the fetchers',
         narration:
-          'In this first version the scheduler sends everything due to one queue at once, fetchers take it as fast as they can and write each result back. The largest store, about 35% of all fetches, receives its whole minute, about 52,500 requests, in the first seconds of every minute. It answers with 429s and challenge pages, then stops answering. Each hung request holds a fetcher connection for a 30-second timeout, the 18,000 connections of the fleet fill within seconds, and the products of every other store wait behind them.',
+          'In this first version the scheduler sends everything due to one queue at once, fetchers take it as fast as they can and write each result back. The largest store, about 35% of all fetches, receives its whole minute, about 52,500 requests, in the first seconds of every minute. It answers with 429s and challenge pages, then stops answering. Each hung request holds a fetcher connection for a 30-second timeout, the 18,000 connections of the fleet fill in about 20 seconds, and the products of every other store wait behind them.',
         tradeoff:
           'One queue drained as fast as possible is the simplest way to hand out work, and it treats every store alike. Stores do not: each tolerates only so many requests a second, a burst above that turns a busy store into a blocked one, and a long timeout lets one store that hangs hold the connections every other store needs.',
         nodes: ['scheduler', 'queue', 'fetchers', 'stores'],
@@ -270,7 +270,7 @@ export const priceTracker: Design = {
       {
         title: 'Pace every store inside its budget',
         narration:
-          'Now the scheduler claims at most a store’s budget for each minute, 1,000 a second for the largest store through its API, and sends every claimed product with a delay that places it in its own second of the minute: the pass for a minute starts 30 seconds before it, and each job’s delay is its slot’s time minus the time it is sent, so the store sees an even rate. The pass takes entries due by the end of that minute, never puts a job in a slot earlier than its nextCheckAt, and claims only entries that get a slot inside the minute; the rest wait for the next pass. A fetcher deletes without fetching a job it receives more than 20 seconds after its slot, and the claim brings the product back. Every request has a 5-second limit. A 429, a 403, a challenge page, or half of 20 fetches in a row failing on one task puts the store in backoff with a conditional write on its record: 1 minute, then 2, 4 and so on up to 60. Then the scheduler sends it one probe after each wait, sent again a minute later if it is lost; a refused probe doubles the wait.',
+          'Now the scheduler claims at most a store’s budget for each minute, 1,000 a second for the largest store through its API, and sends every claimed product with a delay that places it in its own second of the minute: the pass for a minute starts 30 seconds before it, and each job’s delay is its slot’s time minus the time it is sent, so the store sees an even rate. The pass takes entries due by the end of that minute, never puts a job in a slot earlier than its nextCheckAt, and claims only entries that get a slot inside the minute; the rest wait for the next pass. A fetcher deletes without fetching a job it receives more than 20 seconds after its slot, and the claim brings the product back. Every request has a 5-second limit. A 429, a 403, a challenge page, or half of 20 fetches in a row failing with timeouts or 5xx on one task puts the store in backoff with a conditional write on its record: 1 minute, then 2, 4 and so on up to 60. Then the scheduler sends it one probe after each wait, sent again if no result is on the store’s record two minutes later; a refused probe doubles the wait.',
         tradeoff:
           'Pacing at the scheduler needs no shared rate limiter on the fetch path, at the price of unused budget when a store has few due products. The 5-second limit bounds what one store can hold in steady state: its requests arrive at most at its budget, so it ties up at most 5 seconds of that budget, and every store doing so at once is 3,000 × 5 = 15,000 of 18,000 connections. A per-task cap on every request in flight to a store keeps the bound for one store in a catch-up burst too: a store that hangs holds at most about 5 seconds of its budget or 3 requests per task, whichever is larger, in steady state and in a catch-up burst; the largest at most about 5,000 of 18,000 connections, so one store in trouble cannot take the others’ connections. Backing off and never routing around a block keeps the design inside each store’s terms; the store’s prices go stale meanwhile, and the app shows when each was last checked.',
         nodes: ['scheduler', 'queue', 'fetchers', 'stores'],
@@ -295,7 +295,7 @@ export const priceTracker: Design = {
       {
         title: 'Store only changes, in one transaction',
         narration:
-          'The fetcher reads the product and its schedule entry with one strongly consistent BatchGetItem over the two tables, not an isolated snapshot, which is harmless because every write it makes is conditional, and compares prices. The same price, about 95% of checks, is one conditional write that records the check and the next due time, applied only if no later check was recorded first and the entry’s seq still equals the changeSeq the fetcher read, so a stale reading cannot vouch for a price that has since changed; if that seq check fails, the fetcher rereads the product and judges its reading again, which may now commit it as a change. A new price is one transaction: set the product’s price and add 1 to changeSeq, only if changeSeq is still the one read; write the history row keyed by product and observation time; record the check. If another fetch committed first, the transaction fails and the fetcher reads again.',
+          'The fetcher reads the product and its schedule entry with one strongly consistent BatchGetItem over the two tables, not an isolated snapshot, which is harmless because every write it makes is conditional, and compares prices. The same price, about 95% of checks, is one conditional write that records the check and the next due time, applied only if no later check was recorded first and the entry’s seq still equals the changeSeq the fetcher read, so a stale reading cannot vouch for a price that has since changed; if that seq check fails, the fetcher rereads the product and judges its reading again, which may now commit it as a change. A new price is one transaction: set the product’s price and add 1 to changeSeq, only if changeSeq is still the one read; write the history row keyed by product and observation time; record the check. If another fetch committed first, or an alert transaction on the same product was in progress, the transaction is cancelled and the fetcher reads again. A 404, a 410 or an answer the extractor reads as not for sale is a trusted reading with no price: it waits for a second reading like any suspect, and then one transaction sets status to unavailable, adds 1 to changeSeq and records the check, with no history row; the product keeps the last price seen. Its tier still comes from its alert count, so a watched item that returns is seen at its usual interval, and after 30 days unavailable it is checked weekly. A later reading with a price sets it back to listed in the same kind of transaction, with a history row if the price moved.',
         tradeoff:
           'Storing every reading would multiply history by about 20 for prices that stay flat for weeks. Writing a confirmed change and its history row in the same transaction keeps history small and complete: there is no second write to lose and no relay to run. The cost is that the price at a time t means the last change before t, and how often a product was checked is not in the history.',
         nodes: ['fetchers', 'tables'],
@@ -315,7 +315,7 @@ export const priceTracker: Design = {
         narration:
           'A reading of 8.99 for a product at 89.99 is more than half off, so it is a suspect. The fetcher stores it on the schedule entry and sets the entry to tier 0, due in 60 seconds, which puts it at the head of the store’s order in a following pass. The next reading at least a minute later decides: the same 8.99 commits the change, 89.99 drops the suspect as a glitch, and any other price is judged on its own. A price more than double the current one, and a new product’s first price, are suspects too; a suspect with no reading to confirm it lapses after an hour. A reading from a page layout that the store’s extractor does not know is never committed at all.',
         tradeoff:
-          'Alerting on the first reading is a minute faster, and one parsing slip would then send thousands of people to a product that is not on sale. The confirm costs one fetch out of the store’s budget and one to two minutes, on large moves only. It cannot catch a mistake the store itself shows for longer than a minute: that price is real on the store, and it is announced.',
+          'Alerting on the first reading is a minute faster, and one parsing slip would then send thousands of people to a product that is not on sale. The confirm costs one fetch out of the store’s budget and one to about three minutes, on large moves only. It cannot catch a mistake the store itself shows for longer than a minute: that price is real on the store, and it is announced.',
         nodes: ['fetchers', 'stores', 'tables', 'scheduler'],
         travel: [
           ['fetchers', 'stores', 'GET'],
@@ -359,9 +359,9 @@ export const priceTracker: Design = {
       {
         title: 'Fire at most once per drop, then re-arm',
         narration:
-          'A fire worker reads the product’s current price and changeSeq, here 79.99 at 42, and applies it to each alert of its job with one conditional write: armed with a target of at least 79.99 becomes met with firedSeq 42, only if lastSeq is below 42. It then reads the product again; had changeSeq moved, it would apply the newer price to the same alerts before going on. It hands the alert to the notification service with the key alert plus 42, then records notifiedSeq 42. A repeated job finds lastSeq at 42 and changes nothing; one that finds an alert met but not yet notified hands it off again under the same key while the price is still at or below the target, and the notification service drops the repeat. When the price later climbs more than 5% above the target, the same kind of write sets the alert back to armed.',
+          'A fire worker reads the product’s current price and changeSeq, here 79.99 at 42, and applies it to each alert of its job with one conditional write: armed with a target of at least 79.99 becomes met with firedSeq 42, only if lastSeq is below 42. It then reads the product again; had changeSeq moved, it would apply the newer price to the same alerts before going on. It hands the alert to the notification service with the key alert plus 42, then records notifiedSeq 42. A repeated job finds lastSeq at 42 and changes nothing; one that finds an alert met but not yet notified hands it off again under the same key while the price is still at or below the target, and the notification service drops the repeat. When the price later climbs more than 5% above the target, the same kind of write sets the alert back to armed. A worker never fires on a product whose status is unavailable, and the matcher queues nothing for that change: a price that cannot be bought is not a drop.',
         tradeoff:
-          'Firing on every matching change would message the same user each time the price wobbles by a cent. The state on the alert costs three or four writes per drop and gives one alert per drop. Using the current price rather than the price in the record makes late and reordered jobs harmless, and means a drop that is over before its job runs is not announced: users are told only about prices still on the store.',
+          'Firing on every matching change would message the same user each time the price wobbles by a cent. The state on the alert costs four writes per drop and three per re-arm and gives one alert per drop. Using the current price rather than the price in the record makes late and reordered jobs harmless, and means a drop that is over before its job runs is not announced: users are told only about prices still on the store.',
         nodes: ['matcher', 'alerts', 'notify'],
         travel: [
           ['matcher', 'alerts', 'match'],
@@ -375,7 +375,7 @@ export const priceTracker: Design = {
           errorRate: '2%',
           custom: [
             { label: 'Hand-offs', value: '2M/day' },
-            { label: 'Change to hand-off', value: '~20 s' },
+            { label: 'Change to hand-off', value: '~3 s' },
           ],
         },
         load: { matcher: 30, alerts: 15, notify: 20 },
@@ -383,7 +383,7 @@ export const priceTracker: Design = {
       {
         title: 'The notification service goes down',
         narration:
-          'The notification service answers 503 for 40 minutes. Fetching, matching and the alert state go on: alerts still move to met, and only the hand-offs fail. A worker takes one job at a time and, before any call, sets the job’s visibility to its next retry delay: 30 seconds, doubling up to 15 minutes. Each call has a 1-second limit and the job stops at its first failed hand-off, so a service that hangs cannot run the worker into its timeout before the delay is set. A job tries about 100 times over about 24 hours before it moves to a dead-letter queue, and at most 10 workers run at once whatever the backlog. When the service is back, each job finds its alerts met but not notified and hands off those whose price is still at or below the target, under the same keys; a drop that ended meanwhile is settled without a call, and the alert arms again in the normal way after a rise of more than 5%.',
+          'The notification service answers 503 for 40 minutes. Fetching, matching and the alert state go on: alerts still move to met, and only the hand-offs fail. A worker takes up to 7 jobs at a time and, before any call, sets each job’s visibility to its own next retry delay: 30 seconds, doubling up to 15 minutes. Each call has a 1-second limit, a job stops at its first failed hand-off and is reported as failed on its own, and the worker starts no alert after 15 seconds, so a service that hangs cannot run the worker into its timeout before the delays are set. A job tries about 100 times over about 24 hours before it moves to a dead-letter queue, and at most 10 workers run at once whatever the backlog. When the service is back, each job finds its alerts met but not notified and hands off those whose price is still at or below the target, under the same keys; a drop that ended meanwhile is settled without a call, and the alert arms again in the normal way after a rise of more than 5%.',
         tradeoff:
           'Treating a failed hand-off as a failed alert would turn one outage into missing alerts; holding the job keeps the drop and costs a late notification. The backoff and the cap of 10 workers keep the retries from becoming the load that keeps the service down. A job older than a day goes to a dead-letter queue that someone redrives within about 13 days, since a dead-letter message keeps its first enqueue time and is deleted 14 days after it; that is inside the 30 days the notification service keeps its keys, so even a redrive does not repeat a notification.',
         nodes: ['matcher', 'alerts', 'notify'],
@@ -408,7 +408,7 @@ export const priceTracker: Design = {
       {
         title: 'Serve the chart from the edge',
         narration:
-          'Opening a product shows its chart. The API reads the changes in the range plus the last one before it, and turns them into at most a few hundred points: the raw steps up to 3 months, a daily low, high and close for a year, weekly for five years. The answer carries a 5-minute cache lifetime, and the edge, with one shield cache in the Region in front of the API, serves the other requests for that product and range from its cache.',
+          'Opening a product shows its chart. The API reads the changes in the range plus the last one before it, and turns them into at most a few hundred points: the raw steps for a month, a daily low, high and close for a year, weekly for five years. The answer carries a 5-minute cache lifetime, and the edge, with one shield cache in the Region in front of the API, serves the other requests for that product and range from its cache.',
         tradeoff:
           'Returning every change for a five-year chart sends far more points than a screen can draw, and computing the points at read time costs a read of up to a few hundred kilobytes instead of a rollup job to run. The cache costs freshness: a chart can be 5 minutes behind the price, while the alert list shows the current one. When a deal spreads, a million views of one chart become a few reads of the table every 5 minutes.',
         nodes: ['user', 'edge', 'api', 'tables'],
@@ -433,7 +433,7 @@ export const priceTracker: Design = {
       {
         title: 'A zone goes down',
         narration:
-          'An Availability Zone is lost. 15 of the 45 fetcher tasks go with it; the 30 left run at about 83% of their CPU and hold 12,000 connections, room for the usual 1,000 in flight and for the largest store hanging. One of 3 API tasks goes, and 2 carry the 530 requests a second that reach the load balancer at peak. If the scheduler’s task was in that zone, the container service starts it in another within a couple of minutes, inside the 5 minutes of slack that tier 1 has. The tables, queues, stream and functions are regional and keep going.',
+          'An Availability Zone is lost. 15 of the 45 fetcher tasks go with it; the 30 left run at about 83% of their CPU and hold 12,000 connections, room for the usual 1,000 in flight and for the largest store hanging. One of 3 API tasks goes, and 2 carry the 530 requests a second that reach the load balancer at peak. If the scheduler’s task was in that zone, the container service starts it in another within a couple of minutes, inside the 5 minutes of slack that tier 1 has, except for the products the interrupted pass had already claimed, which wait for their 10-minute claims to end. The tables, queues, stream and functions are regional and keep going.',
         tradeoff:
           '45 fetcher tasks where 28 would do is the price of losing a zone without late fetches, and the same margin covers a deploy: fetchers and API start new tasks before they stop old ones. One scheduler task keeps each store’s budget a single count and costs a gap of a couple of minutes when it restarts or is deployed; two at once would need a shared count per store to stay inside budgets.',
         nodes: ['scheduler', 'queue', 'fetchers', 'stores', 'api', 'tables'],
@@ -452,7 +452,7 @@ export const priceTracker: Design = {
           alerts: ['healthy'],
           custom: [{ label: 'Fetcher CPU', value: '83%' }],
         },
-        load: { scheduler: 30, queue: 35, fetchers: 83, stores: 84, api: 45, tables: 52 },
+        load: { scheduler: 30, queue: 35, fetchers: 83, stores: 84, api: 66, tables: 52 },
       },
     ],
   },
@@ -478,7 +478,7 @@ export const priceTracker: Design = {
           from: 'app',
           to: 'edge',
           label: 'POST /alerts {productUrl, targetPrice: 79.99}',
-          note: 'With the user’s session token. The edge never caches this route, and a rate rule per user and address in the firewall limits floods of links.',
+          note: 'With the user’s session token. The edge never caches this route, and rate rules in the firewall limit floods of links per address and per session token, approximately. The firewall knows nothing of users: a cap per user would be a count kept by the API, which this design leaves out.',
         },
         {
           from: 'edge',
@@ -503,7 +503,7 @@ export const priceTracker: Design = {
           to: 'alerts',
           label:
             'TransactWriteItems: Put alert (p7#3, u9) armed, lastSeq 41 IF not exists; Update p7 ADD alertCount 1 IF changeSeq = 41',
-          note: 'Shard 3 is u9’s hash modulo 8. 89.99 is above 79.99, so the alert starts armed. If a change commits between the read and this write, the condition fails and the API reads again, so an alert is never armed against a price that is already gone.',
+          note: 'Shard 3 is u9’s hash modulo 8. 89.99 is above 79.99, so the alert starts armed. If a change commits between the read and this write, the condition fails and the API reads again, so an alert is never armed against a price that is already gone. Two users adding the same product at the same moment can cancel each other too, because both transactions touch the product item: DynamoDB cancels one with a transaction conflict, which the SDK does not retry, so the API retries it up to 3 times after jittered waits of tens of milliseconds, then answers 503 with Retry-After.',
         },
         {
           from: 'api',
@@ -542,8 +542,9 @@ export const priceTracker: Design = {
         {
           from: 'scheduler',
           to: 'sched',
-          label: 'Query due index s12#0, then s12#1, #2, #3: nextCheckAt ≤ 12:00:59, up to 2,400',
-          note: 'At 11:59:30, for the 12:00 minute: entries due by its end, tier 0 first, then 1, 2 and 3, and at most 40 a second × 60. Each job gets a slot no earlier than its own nextCheckAt, and an entry that gets no slot inside the minute is left unclaimed for the next pass; p7 was due at 12:00:37. The index is eventually consistent, which only means that some entries it returns were claimed a moment ago.',
+          label:
+            'Query due index s12#0#0, then tiers 1, 2 and 3 of shard 0: nextCheckAt ≤ 12:00:59, up to 2,400',
+          note: 'The key is store, tier and shard, and s12, at 40 a second, has one shard. At 11:59:30, for the 12:00 minute: entries due by its end, tier 0 first, then 1, 2 and 3, and at most 40 a second × 60. Each job gets a slot no earlier than its own nextCheckAt, and an entry that gets no slot inside the minute is left unclaimed for the next pass; p7 was due at 12:00:37. The index is eventually consistent, which only means that some entries it returns were claimed a moment ago.',
         },
         {
           from: 'scheduler',
@@ -742,7 +743,7 @@ export const priceTracker: Design = {
           from: 'fire',
           to: 'worker',
           label: 'job {p7, shard 3, 12 user ids}',
-          note: 'One job per invocation and at most 10 workers at once. Before any call the worker sets the job’s visibility to its next retry delay, 30 seconds on a first try, doubling to 15 minutes, so a timeout or crash returns it on that schedule.',
+          note: 'Up to 7 jobs per invocation, this one among them, and at most 10 workers at once. Before any call the worker sets each job’s visibility to its own next retry delay, 30 seconds on a first try, doubling to 15 minutes, so a timeout or crash returns it on that schedule. A job that fails is reported alone in the batch response and the others are deleted.',
         },
         {
           from: 'worker',
@@ -894,7 +895,7 @@ export const priceTracker: Design = {
           from: 'scheduler',
           to: 'queue',
           label: 'after blockedUntil: one probe job',
-          note: 'The highest-priority due product of s5. A probe that is lost is simply sent again the next minute.',
+          note: 'The highest-priority due product of s5. The scheduler writes probeSentAt on the store’s record; if no result has changed the record two minutes later, the next pass sends another.',
         },
         {
           from: 'fetcher',
@@ -930,7 +931,7 @@ export const priceTracker: Design = {
           from: 'app',
           to: 'edge',
           label: 'GET /products/p7/history?range=1y',
-          note: 'The cache key is the path and the range. The answer is the same for every user, so it can be shared.',
+          note: 'The cache key is the path and the range. The answer is the same for every user and holds only prices that any visitor to the store can see, so the route asks for no session and can be shared; a rate rule per address in the firewall covers it.',
         },
         {
           from: 'edge',
@@ -1017,7 +1018,7 @@ export const priceTracker: Design = {
         },
       ],
       choice:
-        'Pacing at the scheduler. Each minute it claims at most 60 × the store’s budget among the entries due by the end of that minute, gives each a slot no earlier than its nextCheckAt, claims only those that get a slot inside the minute, and sends each job with DelaySeconds equal to its slot’s time minus the send time, the pass starting 30 seconds before its minute, so each job lands in its own second. A job received more than 20 seconds after its slot is deleted unfetched, so a backlog never turns into a burst of more than 20 seconds of budget; a healthy store can still receive that burst faster than its budget. Every request has a 5-second limit, so in steady state every store hanging at once would hold 3,000 × 5 = 15,000 of 18,000 connections. What protects the others from one store that hangs, in a burst too, is a cap per task on every request in flight to that store, max(3, ceil(budget × 5 s ÷ running tasks)), with a job over the cap deleted unfetched for its claim to bring back: a store that hangs holds at most about 5 seconds of its budget or 3 requests per task, whichever is larger, in steady state and in a catch-up burst; the largest at most about 5,000 of 18,000 connections, so one store in trouble cannot take the others’ connections. The cap limits connections held by a store that hangs, not the rate to a store that answers: a healthy store has budget × latency ÷ tasks in flight per task, about 9 for the largest at 0.4 s against a cap of 112; a slow store near the 5-second limit, above all a small one with a single-digit cap, can lose a share of its jobs to the cap, and they come back with their claims and count as late. A task receives from the queue only while it has free connections, and a job of a store already at its cap is deleted unfetched, so in a catch-up burst a healthy large store may also lose some jobs past its cap; they return with their claims. A block or a run of failures sets backoffLevel and blockedUntil with a conditional write, waits of 1, 2, 4 up to 60 minutes or Retry-After if longer, with one probe after each wait; a refused probe doubles the wait. A store is never retried through other addresses: a block is the store’s answer.',
+        'Pacing at the scheduler. Each minute it claims at most 60 × the store’s budget among the entries due by the end of that minute, gives each a slot no earlier than its nextCheckAt, claims only those that get a slot inside the minute, and sends each job with DelaySeconds equal to its slot’s time minus the send time, the pass starting 30 seconds before its minute, so each job lands in its own second. The pass works in slot order and is planned to end as its minute starts. When DynamoDB or SQS is slow it runs on: a job is sent with whatever delay is left to its slot, none if the slot has come; an entry whose slot is more than 20 seconds past is not claimed and stays due; and the next pass starts only when this one ends. So a slow pass sends less than the budget, never two minutes at once, and what it sends late stays inside the 20 seconds below. A job received more than 20 seconds after its slot is deleted unfetched, so a backlog never turns into a burst of more than 20 seconds of budget; a healthy store can still receive that burst faster than its budget. Every request has a 5-second limit, so in steady state every store hanging at once would hold 3,000 × 5 = 15,000 of 18,000 connections. What protects the others from one store that hangs, in a burst too, is a cap per task on every request in flight to that store, max(3, ceil(budget × 5 s ÷ running tasks)), with a job over the cap deleted unfetched for its claim to bring back: a store that hangs holds at most about 5 seconds of its budget or 3 requests per task, whichever is larger, in steady state and in a catch-up burst; the largest at most about 5,000 of 18,000 connections, so one store in trouble cannot take the others’ connections. The cap limits connections held by a store that hangs, not the rate to a store that answers: a healthy store has budget × latency ÷ tasks in flight per task, about 9 for the largest at 0.4 s against a cap of 112; a slow store near the 5-second limit, above all a small one with a single-digit cap, can lose a share of its jobs to the cap, and they come back with their claims and count as late. A task receives from the queue only while it has free connections, and a job of a store already at its cap is deleted unfetched, so in a catch-up burst a healthy large store may also lose some jobs past its cap; they return with their claims. A block or a run of failures sets backoffLevel and blockedUntil with a conditional write, waits of 1, 2, 4 up to 60 minutes or Retry-After if longer, with one probe after each wait; a refused probe doubles the wait. A store is never retried through other addresses: a block is the store’s answer.',
     },
     {
       question: 'How does a product get fetched once per due time without a lock?',
@@ -1039,7 +1040,7 @@ export const priceTracker: Design = {
         },
       ],
       choice:
-        'The claim: SET nextCheckAt = now + 10 min, attempts + 1 IF nextCheckAt is the value read, so of any number of passes reading a stale index one wins. The fetch result is written only if no later check was recorded (lastCheckedAt < its observation time), and a change only if changeSeq is still the one read, so a slow fetch that loses the race is discarded rather than applied over a newer one. A same-price write also requires the schedule entry’s seq to equal the changeSeq read; if that fails, the fetcher rereads and judges its reading again, which may now commit a change. A failed fetch sets the product due again in 2 minutes, and attempts keeps counting. A product claimed 3 times without a result, such as a page that crashes the extractor, is parked until its next normal interval, which bounds a poison page to 3 fetches per interval.',
+        'The claim: SET nextCheckAt = now + 10 min, attempts + 1 IF nextCheckAt is the value read, so of any number of passes reading a stale index one wins. The fetch result is written only if no later check was recorded (lastCheckedAt < its observation time), and a change only if changeSeq is still the one read, so a slow fetch that loses the race is discarded rather than applied over a newer one. A same-price write also requires the schedule entry’s seq to equal the changeSeq read; if that fails, the fetcher rereads and judges its reading again, which may now commit a change. A failed fetch sets the product due again in 2 minutes, and attempts keeps counting; a 404 or a 410 is an answer, not a failed fetch, and is handled as a reading with no price. A product claimed 3 times without a result, such as a page that crashes the extractor, is parked until its next normal interval, which bounds a poison page to 3 fetches per interval.',
     },
     {
       question: 'How do we match a price change to millions of alerts?',
@@ -1106,7 +1107,7 @@ export const priceTracker: Design = {
         },
       ],
       choice:
-        'The current price with a condition. A worker reads the product’s price and changeSeq S, then writes armed to met only if lastSeq < S and the target is at least the price, or met to armed only if lastSeq < S and the price is more than 5% above the target, compared in whole cents as target × 105 < price × 100. After writing it reads the product again: a change committed between its read and its writes may have been matched before the writes and queued nothing for them, so if changeSeq moved it applies the newer price to the same alerts, up to 3 rounds, and then returns the job to the queue. The hand-off key is alert plus firedSeq; notifiedSeq records the 202. A job that finds an alert met with notifiedSeq behind firedSeq hands it off again under the same key while the current price is still at or below the target, so a crash anywhere between the write and the delete ends in one notification; if the price is back above the target, the worker settles it without a call: one write sets notifiedSeq to firedSeq, only if firedSeq is unchanged and notifiedSeq is absent or lower, and the drop counts as not handed off. The alert stays met and arms again in the normal way, after a price more than 5% above the target, so a wobble around the target still cannot notify twice. Before any call the worker sets the job’s visibility to its next retry delay, 30 seconds doubling to 15 minutes; each call has a 1-second limit and the job stops at its first failure, so the delay holds even when the service hangs: about 100 tries over 24 hours, then the dead-letter queue.',
+        'The current price with a condition. A worker reads the product’s price and changeSeq S, then writes armed to met only if lastSeq < S and the target is at least the price, or met to armed only if lastSeq < S and the price is more than 5% above the target, compared in whole cents as target × 105 < price × 100. After writing it reads the product again: a change committed between its read and its writes may have been matched before the writes and queued nothing for them, so if changeSeq moved it applies the newer price to the same alerts, up to 3 rounds, and then returns the job to the queue. The hand-off key is alert plus firedSeq; notifiedSeq records the 202. A job that finds an alert met with notifiedSeq behind firedSeq hands it off again under the same key while the current price is still at or below the target, so a crash anywhere between the write and the delete ends in one notification; if the price is back above the target, the worker settles it without a call: one write sets notifiedSeq to firedSeq, only if firedSeq is unchanged and notifiedSeq is absent or lower, and the drop counts as not handed off. The alert stays met and arms again in the normal way, after a price more than 5% above the target, so a wobble around the target still cannot notify twice. Before any call the worker sets the visibility of each job in hand, up to 7, to that job’s next retry delay, 30 seconds doubling to 15 minutes; each call has a 1-second limit and a job stops at its first failure, so the delay holds even when the service hangs: about 100 tries over 24 hours, then the dead-letter queue.',
     },
     {
       question: 'How is a glitch told apart from a real drop?',
@@ -1124,7 +1125,7 @@ export const priceTracker: Design = {
         {
           name: 'A second reading a minute later for large moves, and a layout check on every page',
           pros: 'A transient glitch does not survive two readings, and a broken extractor is stopped before it reads a wrong number.',
-          cons: 'One extra fetch and one to two minutes for large moves, and a mistake the store itself shows for longer is still announced.',
+          cons: 'One extra fetch and one to about three minutes for large moves, and a mistake the store itself shows for longer is still announced.',
         },
       ],
       choice:
@@ -1150,7 +1151,7 @@ export const priceTracker: Design = {
         },
       ],
       choice:
-        'Changes only, in a table keyed by product and observation time, five years kept. The API reads the range plus the last change before it, returns raw steps up to 3 months, daily low, high and close for a year and weekly for five years, and sets a 5-minute cache lifetime that the edge honours. Rollups become worth it if chart reads stop fitting behind the cache, or if a single product changes so often that a five-year read passes a megabyte.',
+        'Changes only, in a table keyed by product and observation time, five years kept. The API reads the range plus the last change before it, returns raw steps for a month, daily low, high and close for a year and weekly for five years, and sets a 5-minute cache lifetime that the edge honours. Rollups become worth it if chart reads stop fitting behind the cache, or if a single product changes so often that a five-year read passes a megabyte.',
     },
     {
       question: 'What happens when a store changes its page layout?',
@@ -1219,17 +1220,17 @@ export const priceTracker: Design = {
       {
         property: 'Price state',
         promise:
-          'A product’s price changes only by a transaction conditional on the changeSeq that was read, which adds 1, so its prices have one ordered history; a reading older than the last recorded check is never applied. Every committed change has its history row, written in the same transaction.',
+          'A product’s price changes only by a transaction conditional on the changeSeq that was read, which adds 1, so its prices have one ordered history; a reading older than the last recorded check is never applied. Every committed price change has its history row, written in the same transaction. A product becomes unavailable, or listed again, by the same kind of transaction.',
       },
       {
         property: 'Confirmation',
         promise:
-          'A move of more than half down or more than double up, and the first price of a product, counts only after a second reading at least 60 seconds later gives the same price. A reading from a page layout the store’s record does not know never counts.',
+          'A move of more than half down or more than double up, the first price of a product, and a reading that finds the item not for sale, count only after a second reading at least 60 seconds later says the same. A reading from a page layout the store’s record does not know never counts.',
       },
       {
         property: 'Matching',
         promise:
-          'Every committed change is read from the stream in order per product, and its jobs reach every alert whose target it crosses, including an alert created a moment before it. A change that lands while a worker is writing an alert is picked up by the worker’s second read of the product. Records and jobs are delivered at least once, made harmless by lastSeq on the alert.',
+          'Every committed change, except one skipped as poison (listed under what is not guaranteed), is read from the stream in order per product, and its jobs reach every alert whose target it crosses, including an alert created a moment before it. A change that lands while a worker is writing an alert is picked up by the worker’s second read of the product. Records and jobs are delivered at least once, made harmless by lastSeq on the alert.',
       },
       {
         property: 'Firing',
@@ -1262,6 +1263,10 @@ export const priceTracker: Design = {
       'Announcing a drop that is over before its job runs. The worker uses the current price, so a price that came back up within seconds is not announced.',
       'Catching a wrong price that the store itself shows for more than a minute. Two readings agree, and the alert fires.',
       'That a store honours a price we announce.',
+      'An alert for an item the store no longer sells. Its alerts stay as they are, a new alert on it starts armed, the list shows it as unavailable, and a price that returns is matched like any change.',
+      'Telling a real removal from a store that wrongly answers 404 for more than a minute. Its products are marked unavailable, and each is listed again at its next check that reads a price.',
+      'Hand-offs within 5 minutes on a sale day that fires well over the roughly 875 one-alert jobs a second that 10 workers clear, for more than a few minutes, until the worker cap is raised.',
+      'An answer to every alert request in a rush on one product. Transactions on one product item cancel each other, and past a few tens of creates a second on a single product some requests get a 503 after 3 retries.',
       'Budgets during an overlap of two scheduler tasks, which the deployment settings prevent but a task the container service has lost contact with could cause. Each product is still claimed once; a store could see up to twice its budget until one task stops, and its own 429s would back it off.',
       'Alerts for a change the matcher skipped as poison. Its alerts are evaluated again at the product’s next change, or when someone replays the skipped-changes queue. A bug that throws on every record still skips the records of single-record batches until the rollback; Matcher behind pages within minutes, because batches of more records stall, and the skipped records are replayed from that queue.',
       'A notification for a drop that ended while its hand-off waited, for example during an outage of the notification service. The worker settles it without a call, the alert stays met until a rise of more than 5% arms it, and the hand-off objective counts it as late.',
@@ -1322,7 +1327,7 @@ export const priceTracker: Design = {
     {
       scenario: 'The notification service is down for 40 minutes.',
       impact:
-        'Alerts still move to met; their hand-offs fail and wait. Fetching and matching are unaffected. Users are told late.',
+        'Alerts still move to met; their hand-offs fail and wait. Fetching and matching are unaffected. Users are told late. Late in the outage the refused jobs come back about 140 times a second on top of 46 new ones, which 10 workers absorb while a refusal is fast. If the service hangs to the 1-second limit instead, they make about 70 tries a second, 7 at a time per worker, jobs wait unreceived, re-arms among them, and Fire backlog pages.',
       detection:
         'Handoffs failing from the workers’ own counts within minutes; Hand-offs late as the delayed hand-offs finally succeed.',
       recovery:
@@ -1351,7 +1356,7 @@ export const priceTracker: Design = {
         'Changes wait in the stream and alerts are late. Records that stay unprocessed for 24 hours leave the stream.',
       detection: 'Matcher behind from IteratorAge within minutes; Hand-offs late soon after.',
       recovery:
-        'Roll back; the matcher drains the stream in order and repeats nothing harmful. Records that expired reach the skipped-changes queue as batch metadata, and the products they named are found from changedAt in an export of the products table and replayed.',
+        'Roll back; the matcher drains the stream in order and repeats nothing harmful. A change that left the stream unprocessed is recovered by time, not from the stream: every product whose changedAt falls in the gap is found in an export of the products table and replayed.',
     },
     {
       scenario: 'The schedule table or its due index throttles.',
@@ -1370,6 +1375,23 @@ export const priceTracker: Design = {
         'None needed. The cap of 10 workers is what keeps this burst polite to the notification service.',
     },
     {
+      scenario: 'A sale drops prices across the largest store within an hour.',
+      impact:
+        'Changes at about 5 times the usual rate, about 600 a second, are about 1,250 writes a second on products and on history and about 10,000 match queries a second, inside what the tables take. Fires are the limit: 10% of the 50 million alerts in an hour is about 1,400 a second, nearly all in jobs of one alert because a sale spreads its fires over many products, against the about 875 such jobs a second that 10 workers clear, so jobs queue, hand-offs are more than 5 minutes late after about 8 minutes, and the hour can spend several times the 28-day budget of 560,000 late hand-offs.',
+      detection: 'Fire backlog within minutes, then Hand-offs late.',
+      recovery:
+        'Raise the workers’ maximum and reserved concurrency from 10 to 20, about 1,750 one-alert jobs a second: the rate agreed with the notification service for such days, and 7,000 writes a second on the alerts table, under its warmed 10,000. For an announced sale it is raised before the sale starts. Nothing is dropped meanwhile: jobs wait, and a drop still on the store is handed off late.',
+    },
+    {
+      scenario: 'A store stops selling a product, or its page starts answering 404.',
+      impact:
+        'After a second reading at least a minute later agrees, the product is marked unavailable and keeps its last price. Its alerts do not fire and stay as they are. The check counts, so the product is not late and is not retried as a failure.',
+      detection:
+        'The fetchers’ count of fetches by outcome, logged per store. A store answering 404 for much of its catalogue stands out there; it is a dashboard, not an alarm.',
+      recovery:
+        'None for a real removal: the product is checked at its usual interval, weekly after 30 days, and a reading with a price lists it again and is matched like any change. A store that answered 404 by mistake heals the same way, at each product’s next check.',
+    },
+    {
       scenario: 'An Availability Zone is lost.',
       impact:
         '15 of 45 fetchers and 1 of 3 API tasks go. 30 fetchers run at about 83% of CPU; 2 API tasks carry the peak. If the scheduler was there, scheduling pauses for a couple of minutes.',
@@ -1382,11 +1404,11 @@ export const priceTracker: Design = {
   capacity: {
     assumptions: [
       '300 million products from about 5,000 stores. 1 million have 20 or more alerts, 19 million have at least one, 280 million have none.',
-      '50 million alerts from 20 million users, 2 million of them active a day, about 10 requests each.',
-      'About 5% of checks see a price change; 2% of changes are suspects. 300,000 new products a day.',
+      '50 million alerts from 20 million users, 2 million of them active a day, about 10 requests each, 2 of them the alert list.',
+      'About 5% of checks see a change; suspect readings, counting glitches that are dropped and readings that find the item not for sale, equal 2% of changes. 300,000 new products a day.',
       '2% of fetches fail and are retried once 2 minutes later.',
-      'About 2 million alerts fire a day and as many re-arm. About 1 million alerts are created and 1 million removed a day, about 23 a second together. The most watched product has 100,000 alerts.',
-      'Planning figures, to confirm with a load test: 20 ms of CPU to parse an answer, 400 ms for a fetch on average and 700 ms at p95, 60 KB per answer, 400 connections per fetcher task of 2 vCPU, 400 requests a second per API task, about 50 ms per call to the notification service and about 80 ms for a fire job of one alert.',
+      'About 2 million alerts fire a day and as many re-arm. About 1 million alerts are created and 1 million removed a day, about 23 a second together. The most watched product has 100,000 alerts. A sale day is planned as 10% of all alerts firing within an hour.',
+      'Planning figures, to confirm with a load test: 20 ms of CPU to parse an answer, 400 ms for a fetch on average and 700 ms at p95, 60 KB per answer, 400 connections per fetcher task of 2 vCPU, 400 requests a second per API task, about 50 ms per call to the notification service and about 80 ms for a fire job of one alert, about 0.2 ms of CPU and 10 ms of latency for each DynamoDB or SQS call the scheduler makes, and about 10 ms for a transaction on a product item.',
       'The largest store, through its API, is 35% of all fetches with a budget of 1,000 a second; store budgets sum to 3,000 a second.',
       'About 30% of API requests are charts, and the edge serves 80% of those.',
     ],
@@ -1437,6 +1459,12 @@ export const priceTracker: Design = {
         math: 'Claims 2,510 + checks 2,510 + 123 more for the transactions’ double cost ≈ 5,150. Every claim and check moves nextCheckAt, the index sort key, which is 2 index writes: 4 × 2,510 ≈ 10,050. Warmed to 10,000 and 20,000 writes a second, under the default 40,000 per table and per index.',
       },
       {
+        label: 'Scheduler pass',
+        value:
+          'about 5,000 claims, 500 batch sends and 700 queries a second for 30 seconds; about 1.2 of 2 vCPU',
+        math: '2,510 × 60 = 150,600 claims ÷ 30 s ≈ 5,020/s; 15,060 batches of 10 ÷ 30 s ≈ 500/s; one query per store, tier and shard, about 20,000 plus a few further pages, ÷ 30 s ≈ 700/s. About 6,200 calls/s × 0.2 ms ≈ 1.2 vCPU, and at 10 ms each about 60 calls in flight. In slot order a pass can take 60 seconds, twice its plan, before a job misses its slot or the next pass starts late.',
+      },
+      {
         label: 'Reads for fetches',
         value: 'about 2,510 strongly consistent reads a second on each of products and schedule',
         math: 'One BatchGetItem of two items under 4 KB per fetch, 1 read unit each; under the 12,000 reads a second a new on-demand table starts with.',
@@ -1444,12 +1472,12 @@ export const priceTracker: Design = {
       {
         label: 'Products and history writes',
         value: 'about 300 and 250 a second',
-        math: 'Changes 123 × 2 (transaction) ≈ 246 on each; alert creates and deletes, about 23/s, × 2 ≈ 48 more on products.',
+        math: 'Changes 123 × 2 (transaction) ≈ 246 on each; alert creates and deletes, about 23/s, × 2 ≈ 46 more on products.',
       },
       {
         label: 'Alerts table writes',
-        value: 'about 300 a second',
-        math: 'Creates and deletes, about 23/s, × 3 (base, local index, user index) × 2 (transaction) ≈ 144; fires 23/s × 4 (alert, 2 index writes as the sort key moves, notifiedSeq) ≈ 92; re-arms 23/s × 3 ≈ 69.',
+        value: 'about 250 a second',
+        math: 'Creates and deletes, about 23/s, × 4 (the alert at a transaction’s double cost, the local index, the user index) ≈ 92; fires 23/s × 4 (alert, 2 index writes as the sort key moves, notifiedSeq) ≈ 92; re-arms 23/s × 3 ≈ 69.',
       },
       {
         label: 'Match queries',
@@ -1459,7 +1487,7 @@ export const priceTracker: Design = {
       {
         label: 'Most watched product drops',
         value: 'about 1,000 jobs and 100 seconds of hand-offs',
-        math: '100,000 ÷ 100 = 1,000 jobs, sent interleaved across the shards. 12,500 alerts per shard × 4 writes over 100 s = 500/s per shard, under a partition’s 1,000. Hand-offs: 10 workers × 5 calls at a time × 20 a second ≈ 1,000/s.',
+        math: '100,000 ÷ 100 = 1,000 jobs, sent interleaved across the shards. 12,500 alerts per shard × 4 writes over 100 s = 500/s per shard, under a partition’s 1,000. Hand-offs: 10 workers × 7 alerts at a time ÷ 70 ms each (a write, a 50 ms call, a write) ≈ 1,000/s.',
       },
       {
         label: 'Hand-offs',
@@ -1468,8 +1496,13 @@ export const priceTracker: Design = {
       },
       {
         label: 'Fire jobs',
-        value: 'about 46 a second, 10 workers clear about 125',
-        math: 'Most jobs carry one alert: 23 fires + 23 re-arms ≈ 46 jobs/s. A one-alert job is about 80 ms (a read, a write, a second read, a 50 ms call, a write): 10 workers ÷ 0.08 s ≈ 125 jobs/s. After a 40-minute outage about 23 × 2,400 ≈ 55,000 jobs wait; each returns within its delay, at most 15 minutes, and the spare 125 − 46 ≈ 79 jobs/s clear them in about 12 minutes of work, so the backlog is gone about 15 minutes after recovery.',
+        value: 'about 46 a second, 10 workers clear about 875',
+        math: 'Most jobs carry one alert: 23 fires + 23 re-arms ≈ 46 jobs/s. A worker takes up to 7 jobs per invocation and works on 7 alerts at a time; a one-alert job is about 80 ms (a read, a write, a second read, a 50 ms call, a write): 10 workers × 7 ÷ 0.08 s ≈ 875 jobs/s. After a 40-minute outage about 23 × 2,400 ≈ 55,000 jobs wait; each returns within its delay, at most 15 minutes, and the spare 875 − 46 ≈ 830 jobs/s clear them in about a minute of work, so the backlog is gone about 15 minutes after recovery. During the outage, jobs at their retry ages of 30, 90, 210, 450, 930 and 1,830 s add up to 23 × 6 ≈ 140 tries/s; a refused try is about 30 ms, so 10 workers make about 10 × 7 ÷ 0.03 s ≈ 2,300 a second.',
+      },
+      {
+        label: 'Sale day',
+        value: 'about 1,400 fires a second for an hour, against about 875 one-alert jobs a second',
+        math: '10% of 50M alerts in an hour = 5M ÷ 3,600 ≈ 1,390/s, about 2.3 for each of the 600 changes a second and spread over 8 shards, so nearly every job carries one alert. The backlog grows about 1,390 − 875 ≈ 515/s and passes 875 × 300 ≈ 262,000, 5 minutes of hand-offs, after about 8 minutes. Late budget for 28 days: 1% × 2M × 28 = 560,000. With 20 workers: about 1,750 one-alert jobs/s and 1,750 × 4 = 7,000 alert writes/s, under the warmed 10,000.',
       },
       {
         label: 'Retry span of a hand-off',
@@ -1478,18 +1511,19 @@ export const priceTracker: Design = {
       },
       {
         label: 'Storage',
-        value: 'about 120 GB of products, 90 GB of schedule, 0.5 TB of history a year',
-        math: 'Products 300M × 400 B = 120 GB. Schedule 300M × 150 B = 45 GB, and about as much in its index. History 10.6M × 365 ≈ 3.9 billion rows × 120 B with overhead ≈ 465 GB a year.',
+        value:
+          'about 120 GB of products, 90 GB of schedule, 0.5 TB of history a year and 2.3 TB at five years',
+        math: 'Products 300M × 400 B = 120 GB. Schedule 300M × 150 B = 45 GB, and about as much in its index. History 10.6M × 365 ≈ 3.9 billion rows × 120 B (about 50 B of data plus DynamoDB’s storage overhead per item) ≈ 465 GB a year, × 5 ≈ 2.3 TB for the five years kept.',
       },
       {
         label: 'Tracker API',
         value: '700 a second at the edge at peak, 530 at the load balancer; 3 tasks',
-        math: '2M × 10 = 20M a day ≈ 231/s; peak × 3 ≈ 700/s. Charts 6M, 80% from the edge: 4.8M fewer ≈ 15.2M ≈ 176/s, peak ≈ 530/s. 530 ÷ 400 → 2 tasks; 3 cover a zone.',
+        math: '2M × 10 = 20M a day ≈ 231/s; peak × 3 ≈ 700/s. Charts 6M, 80% from the edge: 4.8M fewer ≈ 15.2M ≈ 176/s, peak ≈ 530/s. 530 ÷ 400 → 2 tasks; 3 cover a zone. The alert list is 2 of a user’s 10 requests, 4M a day and about 140/s at peak; with 2.5 alerts per user it is one index query and a batch read of about 8 items, about 5 read units, so about 700 read units a second.',
       },
       {
-        label: 'Egress through NAT gateways',
+        label: 'Traffic through NAT gateways',
         value: 'about 1.2 Gbps',
-        math: '2,510 × 60 KB ≈ 150 MB/s ≈ 1.2 Gbps, about 0.4 Gbps per zone, under the 5 Gbps a NAT gateway starts at.',
+        math: '2,510 × 60 KB ≈ 150 MB/s ≈ 1.2 Gbps, about 0.4 Gbps per zone, under the 5 Gbps a NAT gateway starts at. Nearly all of it is answers coming in: about 13 TB a day pays the gateway’s charge per gigabyte processed, the largest line of the bill and one more reason to prefer a store’s compact API answer to its page.',
       },
       {
         label: 'Error budgets over 28 days',
@@ -1499,11 +1533,12 @@ export const priceTracker: Design = {
     ],
     implications: [
       'Fetching is the load and the stores own its limit: 2,500 fetches a second against 530 API requests. A choice that saves a fetch (one product per item, tiers, changes only) is worth more than one that saves a server.',
-      'The schedule’s due index takes four writes per fetch and is the largest DynamoDB load. Each store’s due entries are spread over one shard per 100 fetches a second of that store, so no index partition passes about 400 writes a second.',
+      'The schedule’s due index takes four writes per fetch and is the largest DynamoDB load. Each store’s due entries are spread over one shard per 100 fetches a second of that store, so an index partition takes about 400 writes a second on average and about 600 while a pass claims, under a partition’s 1,000.',
       'Changes are rare, about 5% of checks, so a transaction’s double cost, the stream and 2,000 mostly empty match queries a second are cheap, and matching needs no shortcut.',
-      'Alerts burst per product, not in total: 8 shards per product keep the most watched one under a partition’s write limit, and the cap of 10 workers keeps a burst near 1,000 hand-offs a second, or about 125 one-alert jobs a second against about 46 arriving.',
+      'On an ordinary day alerts burst per product, not in total: 8 shards per product keep the most watched one under a partition’s write limit, and the cap of 10 workers, each on 7 alerts at a time, keeps a burst from full jobs near 1,000 hand-offs a second, and clears about 875 one-alert jobs a second against about 46 arriving. On a sale day they burst in total, about 1,400 one-alert jobs a second, the cap of 10 workers is the limit, and it is raised to 20 by plan.',
+      'Every alert create, target change and delete, and every price change, is a transaction that includes the product item, and of two transactions on one item DynamoDB cancels one. At about 10 ms per transaction, one product takes a few tens of alert creates a second before the API’s 3 retries run out and some requests get a 503. That is far above the 12 creates a second of all products together, and it is the limit in a rush on one product.',
       'The fleet is 45 fetchers where 28 would do and 3 API tasks where 2 would, so a zone can go. Deploys start new tasks before stopping old ones: fetchers at least 100% and at most 125% of 45, which starts 11 new tasks at a time, and the API at most 200%. A fetcher is ready as soon as its container runs, because it loads no state, so the deploy never lowers capacity.',
-      'The scheduler is one task, deployed at most 100% and at least 0%: a deploy or a restart leaves a gap of a couple of minutes, inside tier 1’s 5 minutes of slack, and two tasks never run at once from a deploy.',
+      'The scheduler is one task, deployed at most 100% and at least 0%: a deploy or a restart leaves a gap of a couple of minutes, inside tier 1’s 5 minutes of slack except for the products the interrupted pass had claimed, which are late until their 10-minute claims end, and two tasks never run at once from a deploy.',
     ],
   },
   infrastructure: {
@@ -1515,7 +1550,7 @@ export const priceTracker: Design = {
         part: 'Edge',
         service:
           'Amazon CloudFront with AWS WAF and Origin Shield in the API’s Region, additional metrics turned on',
-        why: 'Every API request passes through it. Only the history route is cached, keyed by path and range, for the 5 minutes the API sets; Origin Shield puts one regional cache in front of the API so that edge locations ask it rather than the API. WAF holds the rate rules per user and address.',
+        why: 'Every API request passes through it. Only the history route is cached, keyed by path and range, for the 5 minutes the API sets; Origin Shield puts one regional cache in front of the API so that edge locations ask it rather than the API. WAF holds the rate rules, which count requests per address and per session token, the Authorization header value as a custom key, approximately and over a window of 1 to 10 minutes; they have no notion of a user.',
         watch:
           'Requests, 5xxErrorRate and TotalErrorRate; CacheHitRate and OriginLatency, which need additional metrics. WAF BlockedRequests per rule.',
       },
@@ -1538,7 +1573,7 @@ export const priceTracker: Design = {
       {
         part: 'Alerts',
         service:
-          'Amazon DynamoDB, on-demand, keyed by productId#shard and userId; a local secondary index byTarget whose sort key is state#target, the target as 12 digits of minor units (such as armed#000000007999), keys only; a global secondary index byUser with keys only',
+          'Amazon DynamoDB, on-demand, warmed to 10,000 writes and 20,000 reads a second, keyed by productId#shard and userId; a local secondary index byTarget whose sort key is state#target, the target as 12 digits of minor units (such as armed#000000007999), keys only; a global secondary index byUser with keys only',
         why: 'The local index is what allows strongly consistent range reads by target, which close the race between a new alert and a change. The user index serves the alert list and is written only when an alert is created or removed.',
         watch:
           'ConsumedWriteCapacityUnits, WriteKeyRangeThroughputThrottleEvents, ConditionalCheckFailedRequests and SuccessfulRequestLatency.',
@@ -1547,7 +1582,7 @@ export const priceTracker: Design = {
         part: 'Scheduler',
         service:
           'Amazon ECS on AWS Fargate, one task of 2 vCPU, maximum 100% and minimum healthy 0%',
-        why: 'One task keeps each store’s budget a single count. The deployment settings stop the old task before the new one starts, so a deploy never runs two.',
+        why: 'One task keeps each store’s budget a single count. The deployment settings stop the old task before the new one starts, so a deploy never runs two. A pass is about 6,200 DynamoDB and SQS calls a second for 30 seconds, about 60% of the task’s CPU.',
         watch:
           'ECS RunningTaskCount (Container Insights). Custom: TierOneClaims, TierOneLate, BlockedBudgetPct, parked products.',
       },
@@ -1577,8 +1612,8 @@ export const priceTracker: Design = {
       {
         part: 'Fire queue and workers',
         service:
-          'Amazon SQS standard queue (3-minute visibility, 4 days of retention, redrive after 100 receives to a dead-letter queue kept 14 days) and AWS Lambda with an SQS event source mapping: batch size 1, maximum concurrency 10, reserved concurrency 10, a 25-second function timeout, under a sixth of the visibility',
-        why: 'Each job retries on its own. The worker sets the backoff through ChangeMessageVisibility before its first call, and calls have a 1-second limit, so 100 alerts at 5 at a time take at most 20 seconds, inside the 25-second timeout. The concurrency cap paces hand-offs at about 1,000 a second whatever the backlog.',
+          'Amazon SQS standard queue (3-minute visibility, 4 days of retention, redrive after 100 receives to a dead-letter queue kept 14 days) and AWS Lambda with an SQS event source mapping: batch size 7 with partial batch responses (ReportBatchItemFailures), maximum concurrency 10, reserved concurrency 10, a 25-second function timeout, under a sixth of the visibility',
+        why: 'Each job retries on its own: the worker sets each job’s backoff through ChangeMessageVisibility before its first call and returns the ids of the jobs that failed, so only those come back. It works on 7 alerts at a time across the jobs in hand, calls have a 1-second limit, and it starts no alert after 15 seconds and reports the unfinished jobs as failed, so an invocation ends inside the 25-second timeout; 7 full jobs, 700 alerts, take about 7 seconds. The concurrency cap holds hand-offs to about 1,000 a second at most whatever the backlog, about 875 a second when every job carries one alert.',
         watch:
           'ApproximateAgeOfOldestMessage and ApproximateNumberOfMessagesVisible on the queue, ApproximateNumberOfMessagesVisible on the dead-letter queue; Lambda Errors and Throttles. Custom: Fires, Handoffs, OnTimeHandoffs and HandoffErrors.',
       },
@@ -1604,24 +1639,24 @@ export const priceTracker: Design = {
       },
     ],
     limits: [
-      'An SQS message is at most 1 MiB; fetch and fire jobs are under 4 KB. A message can be delayed by at most 15 minutes, and pacing uses up to about 90 seconds: a pass starts 30 seconds before its minute.',
+      'An SQS message is at most 1 MiB; a fetch job is under 1 KB and a fire job of 100 user ids under 8 KB. A message can be delayed by at most 15 minutes, and pacing uses up to about 90 seconds: a pass starts 30 seconds before its minute.',
       'An SQS visibility timeout lasts at most 12 hours and can be changed per message with ChangeMessageVisibility, which is how the backoff of a fire job reaches 15 minutes. A redrive policy moves a message after 1 to 1,000 receives.',
       'ApproximateAgeOfOldestMessage leaves out a message received three or more times without being deleted, which moves to the back of the queue, so the fire queue’s age goes blind to jobs that are retrying; Handoffs failing covers them, and the dead-letter queue is watched by visible messages.',
       'SQS metrics arrive once a minute, and a queue that has been idle can take up to 15 minutes to report again. The fetch and fire queues are polled all the time; the dead-letter and skipped-changes queues are not, so their alarms can lag by that much.',
-      'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A transactional write costs double, and TransactWriteItems takes up to 100 items. A new on-demand table sustains 4,000 writes and 12,000 reads a second, so the schedule table and its index are warmed ahead.',
+      'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A transactional write costs double, and TransactWriteItems takes up to 100 items. A new on-demand table sustains 4,000 writes and 12,000 reads a second, so the schedule table, its index and the alerts table are warmed ahead.',
       'The default on-demand quota is 40,000 read and 40,000 write request units a second for a table, and the same for any one of its global secondary indexes, adjustable.',
       'A global secondary index is updated asynchronously and is eventually consistent. Changing an indexed key attribute costs two index writes, and an index short of capacity throttles writes to its table.',
       'A local secondary index can be read with strongly consistent queries and must be created with the table. A table with one limits each partition key value to 10 GB across the table and its local indexes and stores that item collection in one partition, so its writes share one partition’s limit. That limit, not the 10 GB, is why alerts are spread over 8 shards per product.',
       'DynamoDB Streams keeps records 24 hours, each once and in order per item, and no more than two processes should read a shard at once. The matcher is the only reader.',
       'A DynamoDB Streams event source mapping retries a failed batch until the records expire by default; MaximumRetryAttempts and MaximumRecordAgeInSeconds can lower that. An SQS on-failure destination receives metadata only (shard and sequence numbers), not the records.',
       'ReturnValuesOnConditionCheckFailure returns the item on a failed condition and consumes no read units.',
-      'An SQS event source mapping’s maximum concurrency is between 2 and 1,000 and should not exceed the function’s reserved concurrency.',
+      'An SQS event source mapping’s maximum concurrency is between 2 and 1,000 and should not exceed the function’s reserved concurrency. With ReportBatchItemFailures the function returns the ids of the messages that failed and only those become visible again; an exception fails the whole batch.',
       'A NAT gateway starts at 5 Gbps and scales to 100 Gbps; each of its IPv4 addresses supports up to 55,000 simultaneous connections to each unique destination, and a gateway can have up to 8 addresses.',
       'CloudFront publishes its metrics in us-east-1; CacheHitRate and OriginLatency are available only with additional metrics turned on. AWS WAF attaches to CloudFront and to an Application Load Balancer.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero, and RequestCount counts only requests for which a target was chosen and is reported only while targets are registered. That is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator.',
       'ECS maximumPercent counts running, pending and stopping tasks, and minimumHealthyPercent rounds up.',
       'A CloudWatch alarm with periods shorter than an hour can evaluate at most one day of them, 1,440 one-minute periods; with periods of an hour or more, seven days. An alarm reads more data points than its evaluation periods, the evaluation range: 5 points for a 2-of-3 alarm in the documented example, so on 5-minute windows silence fires such an alarm only about 20 minutes later. Delays caused by missing data on 1-minute alarms are written here as a few minutes.',
-      'Alarms on AWS/DynamoDB metrics ignore missing data by default, and throttle metrics have points only in minutes with a throttle, so those alarms read FILL(metric, 0) through metric math.',
+      'Alarms on AWS/DynamoDB metrics always ignore missing data, whatever the alarm’s setting, and throttle metrics have points only in minutes with a throttle, so those alarms read FILL(metric, 0) through metric math.',
     ],
   },
   slos: [
@@ -1642,7 +1677,7 @@ export const priceTracker: Design = {
       target:
         '99% handed to the notification service within 5 minutes of the confirmed change, over 28 days',
       measure:
-        'Published by the fire workers as Fires (alerts moved from armed to met) and OnTimeHandoffs, counts with no dimensions; late is Fires minus OnTimeHandoffs. The clock starts at the alert’s firedAt, the commit time of the confirmed change it fired at, recorded in the firing write so that a retry after a later change does not restart it; a job that finds a later change still under the target fires at that change, so its clock starts there, and stops at the 202; a hand-off is counted in OnTimeHandoffs only when its notifiedSeq write succeeds, and that write requires notifiedSeq to be absent or lower than firedSeq, so a repeat or a racing copy is not counted twice. A drop handed off late, never handed off because the price went back up, or left in the dead-letter queue counts as late. Counted per window, a hand-off that lands in the window after its fire balances out in steady traffic.',
+        'Published by the fire workers as Fires (alerts moved from armed to met) and OnTimeHandoffs, counts with no dimensions; late is Fires minus OnTimeHandoffs. The clock starts at the alert’s firedAt, the changedAt of the confirmed change it fired at, which is when its confirming reading was taken, recorded in the firing write so that a retry after a later change does not restart it; a job that finds a later change still under the target fires at that change, so its clock starts there, and stops at the 202; a hand-off is counted in OnTimeHandoffs only when its notifiedSeq write succeeds, and that write requires notifiedSeq to be absent or lower than firedSeq, so a repeat or a racing copy is not counted twice. A drop handed off late, never handed off because the price went back up, or left in the dead-letter queue counts as late. Counted per window, a hand-off that lands in the window after its fire balances out in steady traffic.',
     },
   ],
   alarms: [
@@ -1725,15 +1760,16 @@ export const priceTracker: Design = {
     },
   ],
   evolution: {
-    mvp: 'One scheduler task, one fetch queue paced by delays, fetchers with a timeout and manual backoff, the conditional claim, the change transaction with its history row, and the stream into a matcher that writes alert state with lastSeq and hands off under the key alert plus changeSeq. Present from day one because they are hard to add once data exists: the derived productId, the alert key by user and product, changeSeq on the product, and the alert shards. Left out at first: the edge cache for charts, layout fingerprints (the confirm alone catches most glitches), automatic backoff and probes, tier 0, and the parse-failure rollup.',
+    mvp: 'One scheduler task, one fetch queue paced by delays, fetchers with a timeout and manual backoff, the conditional claim, the change transaction with its history row, and the stream into a matcher that writes alert state with lastSeq and hands off under the key alert plus changeSeq. Present from day one because they are hard to add once data exists: the derived productId, the alert key by user and product, changeSeq on the product, and the alert shards. Left out at first: the edge cache for charts, layout fingerprints (the confirm alone catches most glitches), automatic backoff and probes, tier 0 (a suspect is simply due again a minute later in its own tier), and the parse-failure rollup.',
     atScale: [
       'At 10x products and alerts, the stores’ budgets do not grow 10x: tier 2 and 3 intervals get longer, and the work turns to agreements with stores for feeds or higher limits. Fetches stay near the 3,000 a second the budgets allow, so the schedule table’s writes, about 6,000 a second with its index near 12,000, barely move; its storage grows 10x, about 900 GB with its index, and the index gets more shards per store as each store’s due entries multiply.',
       'At 10x, one scheduler process has more to read, not more to send: ten times the products mean ten times the due entries to query and the counts it publishes, the late and parked tier-1 products and those of stores in backoff, while fetches stay near 3,000 a second. Stores are split among several tasks, each owning a fixed set, with a per-store counter for the minute’s budget so that an overlap cannot exceed it.',
       'At 10x alerts on the most watched products, 8 shards are not enough: hot products get more shards, recorded on the product so the matcher queries all of them.',
+      'At 10x alert creates on one product, the alert leaves the product’s transaction: a conditional put of the alert, then a second read of the product, as the fire worker does, to apply a change that landed meanwhile, with the alert count kept from the alerts table’s stream. Creates on one product then stop cancelling each other.',
       'At 100x, fetchers move close to the stores they read, in more than one Region, and history moves to cheaper storage with older years in files.',
     ],
     firstBottleneck:
-      'The stores’ budgets, which no amount of hardware raises: at 84% of the sum today, the next growth in watched products lengthens intervals unless stores agree to more. Inside the design, the first to hurt is the schedule’s due index, with four writes per fetch.',
+      'The stores’ budgets, which no amount of hardware raises: at 84% of the sum today, the next growth in watched products lengthens intervals unless stores agree to more. Inside the design, the first to hurt is the schedule’s due index, with four writes per fetch. The scheduler’s pass is next: about 6,200 calls a second for 30 seconds use about 60% of its 2 vCPU.',
     avoided: [
       'A queue per store. 5,000 queues for pacing that message delays already give. Worth it if a few stores need dedicated egress or credentials.',
       'A shared rate limiter on the fetch path. Pacing at the scheduler needs no component that can stop every fetch. Worth it with several schedulers.',
