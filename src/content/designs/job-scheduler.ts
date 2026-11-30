@@ -4,14 +4,14 @@ export const jobScheduler: Design = {
   slug: 'job-scheduler',
   title: 'Distributed job scheduler',
   summary:
-    'Run millions of one-off and recurring jobs at the right time: lose no job once it is accepted, make a duplicate run harmless, retry what fails, and keep working when machines die.',
+    'Run millions of one-off and recurring jobs at the right time: acknowledge a job only once it is on a quorum of copies, make a duplicate run harmless, retry what fails, and keep working when machines die.',
   difficulty: 'Medium',
   minutes: 9,
   requirements: {
     functional: [
       'Schedule a job to run once at a given time, or on a recurring schedule (cron).',
       'Run the job, retry it on failure, and give up after a limit.',
-      'Cancel or pause a job, and see the history of every run.',
+      'Read, change, pause, resume or cancel a job, replay a dead-lettered run, and see the history of every run.',
     ],
     nonFunctional: [
       'Durable: a job is acknowledged only after its write is stored on a quorum of copies across zones, so it survives restarts and machine failures.',
@@ -31,15 +31,17 @@ export const jobScheduler: Design = {
   entities: [
     {
       name: 'Job',
-      description: 'Type, payload, schedule (time or cron plus time zone), next run time, status.',
+      description:
+        'Owner, type, payload with its schema version, schedule (time or cron plus time zone), catch-up policy, priority, partition, next run time, status.',
     },
     {
       name: 'Run',
-      description: 'One execution of a job: attempt number, worker, start, end, result.',
+      description:
+        'One occurrence of a job, unique by (job id, scheduled time): status, attempt number, dispatch deadline, last heartbeat, worker, start, end, result.',
     },
     {
       name: 'Partition lease',
-      description: 'Which dispatcher owns which slice of jobs, and until when.',
+      description: 'Which dispatcher owns which slice of jobs, until when, and under which epoch.',
     },
   ],
   api: [
@@ -47,13 +49,30 @@ export const jobScheduler: Design = {
       method: 'POST',
       path: '/jobs',
       description:
-        'Body: type, payload, runAt or cron + timeZone, maxAttempts, idempotencyKey. Returns 201 with the job id.',
+        'Body: type, payload (with schemaVersion), runAt or cron + timeZone, maxAttempts, catchUp (runOnce, runAll or skip), priority (standard or critical), idempotencyKey. Returns 201 with the job id.',
+    },
+    {
+      method: 'GET',
+      path: '/jobs/{id}',
+      description: 'The job with its schedule, status and next run time, only for its owner.',
+    },
+    {
+      method: 'PATCH',
+      path: '/jobs/{id}',
+      description:
+        'Changes the schedule, payload or limits. The next run time is recomputed in the same update; an occurrence already claimed is not recalled.',
     },
     {
       method: 'POST',
-      path: '/jobs/{id}/pause · /jobs/{id}/cancel',
+      path: '/jobs/{id}/pause · /jobs/{id}/resume · /jobs/{id}/cancel',
       description:
-        'Stops future runs. With stopRunning, a run in progress is asked to stop at its next checkpoint.',
+        'Pause and cancel stop future runs. With stopRunning, a run in progress is asked to stop at its next checkpoint. Resume computes the next run from the current time; occurrences that fell inside the pause are not run.',
+    },
+    {
+      method: 'POST',
+      path: '/jobs/{id}/runs/{runId}/replay',
+      description:
+        'Called by the owner, or by the tool that drains the dead-letter queue. Returns a dead-lettered run to dispatched with a new attempt budget and a deadline already past, so the sweeper enqueues it. The run id does not change, which keeps the replay harmless.',
     },
     {
       method: 'GET',
@@ -69,7 +88,7 @@ export const jobScheduler: Design = {
   highLevel: {
     label: 'Run a job through the scheduler',
     intro:
-      'Follow one job from the moment it is scheduled until it has run, including what happens when a worker dies or the job keeps failing. The design grows as it needs to: watch a midnight burst leave one dispatcher behind until partitions and leases join, then the queue, workers and history. Numbers are illustrative; P95 here is how late a job starts, and the error rate is the share of runs that fail, not of API calls. Press play, or step through the stages.',
+      'Follow one job from the moment it is scheduled until it has run, including what happens when a worker dies or the job keeps failing. The design grows as it needs to: watch a midnight burst leave one dispatcher behind until partitions and leases join, then the queue, workers and history. Numbers are illustrative; the rate shown is runs coming due, not API calls, P95 is how late a job starts, and the error rate is the share of runs that fail, not of API calls. Press play, or step through the stages.',
     nodes: [
       { id: 'service', title: 'Services', detail: 'Schedule a job', column: 0, row: 'middle' },
       { id: 'api', title: 'Scheduler API', detail: 'Validate + store', column: 1, row: 'middle' },
@@ -201,7 +220,7 @@ export const jobScheduler: Design = {
       {
         title: 'Claim and advance in one step',
         narration:
-          'A dispatcher claims due jobs in batches of 500 with a conditional update (or a row lock that skips rows already locked), marks them dispatched, writes a run record with a dispatch deadline, and for recurring jobs computes the next run time, all in the same transaction.',
+          'A dispatcher claims due jobs in batches of 500 under a row lock that skips rows already locked, marks them dispatched, writes a run record with a dispatch deadline, and for recurring jobs computes the next run time, all in the same transaction.',
         tradeoff:
           'Claiming and advancing atomically is what stops the same run from being fired twice when two dispatchers overlap. Skipping locked rows lets several dispatchers work on the same table without waiting on each other. Batches take the four dispatchers from 800 claims a second to 50,000, at the cost of larger transactions on the primary.',
         nodes: ['jobs', 'dispatcher'],
@@ -218,7 +237,7 @@ export const jobScheduler: Design = {
       {
         title: 'Hand off to a work queue',
         narration:
-          'Claimed jobs are put on a queue. The workers of the next stage pull from it, and their pool scales on how many jobs are waiting. The claim and the enqueue are two separate steps, so a sweeper, a small background task that is not drawn, puts back on the queue any run that was claimed but not started by its deadline.',
+          'Claimed jobs are put on a queue. The workers of the next stage pull from it, and their pool scales on how many jobs are waiting. At the peak the hop through the queue to a worker adds about a second to the second the claims take. The claim and the enqueue are two separate steps, so a sweeper, a small background task that is not drawn, puts back on the queue any run that was claimed but not started by its deadline.',
         tradeoff:
           'The queue separates deciding when to run from actually running, so slow jobs never delay scheduling. It delivers at least once, which means the job code itself must tolerate running twice.',
         nodes: ['dispatcher', 'queue'],
@@ -226,7 +245,7 @@ export const jobScheduler: Design = {
         short: 'Work queue',
         metrics: {
           requestsPerSecond: '50K',
-          p95Latency: '1 s',
+          p95Latency: '2 s',
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
@@ -243,7 +262,7 @@ export const jobScheduler: Design = {
         short: 'Run',
         metrics: {
           requestsPerSecond: '50K',
-          p95Latency: '1 s',
+          p95Latency: '2 s',
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
@@ -261,7 +280,7 @@ export const jobScheduler: Design = {
         short: 'History',
         metrics: {
           requestsPerSecond: '50K',
-          p95Latency: '1 s',
+          p95Latency: '2 s',
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
@@ -278,7 +297,7 @@ export const jobScheduler: Design = {
         short: 'Retry + DLQ',
         metrics: {
           requestsPerSecond: '50K',
-          p95Latency: '1 s',
+          p95Latency: '2 s',
           errorRate: '0.3%',
           healthy: '4 / 4',
         },
@@ -340,7 +359,7 @@ export const jobScheduler: Design = {
         {
           from: 'db',
           to: 'api',
-          label: 'committed in 3 zones',
+          label: 'committed on a quorum',
           note: 'Aurora acknowledges the commit only after a quorum of storage copies across three zones has it, so losing a node loses nothing.',
           style: 'reply',
         },
@@ -419,7 +438,7 @@ export const jobScheduler: Design = {
           to: 'db',
           label:
             'UPDATE run SET status = running, start_token = :t WHERE id = :run AND status = dispatched AND attempt = :n',
-          note: 'A conditional start: if another worker already started this attempt, or the attempt number in the message is stale, no row changes and this copy is dropped as a duplicate. The update also writes a start token that the worker generates for this delivery: if its reply was lost and the retried update changes no row, the worker reads the row, finds its own token on the same attempt, still running, and carries on, instead of dropping a run that it alone started.',
+          note: 'A conditional start: if another worker already started this attempt, or the attempt number in the message is stale, no row changes and this copy is dropped as a duplicate. The update also writes a start token that the worker generates for this delivery: if its reply was lost and the retried update changes no row, the worker reads the row, finds its own token on the same attempt, still running, and carries on, instead of dropping a run that it alone started. A worker sends this update for all the runs of one receive batch, up to 10, in one statement that returns the ids it won, and the same transaction takes the concurrency slots of their tenant and job type.',
         },
         {
           from: 'worker',
@@ -431,14 +450,14 @@ export const jobScheduler: Design = {
           from: 'worker',
           to: 'db',
           label: 'heartbeat every 10 s',
-          note: 'While the job works, heartbeats keep the run alive. Three missed ones and the sweeper declares the run lost and retries it, or records it dead-lettered if that was the last allowed attempt.',
+          note: 'While the job works, heartbeats keep the run alive; a worker sends the heartbeats of all its runs in one statement. A heartbeat, and the checkpoint a long job saves with it, carries the attempt number and is rejected for a stale attempt, so an old worker that wakes up cannot overwrite the checkpoint of the new attempt. Three missed ones and the sweeper declares the run lost and retries it, or records it dead-lettered if that was the last allowed attempt.',
           style: 'async',
         },
         {
           from: 'worker',
           to: 'db',
           label: 'finish: succeeded',
-          note: 'The result is accepted only for the current attempt, which acts as a fencing token against an old attempt that wakes up.',
+          note: 'The result is accepted only for the current attempt, which acts as a fencing token against an old attempt that wakes up. A worker flushes the finishes of runs that end together in one statement, which also gives back their concurrency slots.',
         },
         {
           from: 'worker',
@@ -562,7 +581,7 @@ export const jobScheduler: Design = {
           from: 'd2',
           to: 'db',
           label: 'claim backlog',
-          note: 'The waiting jobs start up to one lease period late, then the partition is on time again.',
+          note: 'The waiting jobs start a little over one lease period late (the lease, plus the wait until dispatcher 2 next looks for expired leases), then the partition is on time again.',
         },
         {
           from: 'd1',
@@ -590,13 +609,13 @@ export const jobScheduler: Design = {
           from: 'eb',
           to: 'rec',
           label: 'start, 10:05',
-          note: 'Once an hour is well inside EventBridge’s one-minute minimum, so a managed schedule fits here, unlike the sweeper.',
+          note: 'Once an hour is far above the one-minute granularity of EventBridge schedules, so a managed schedule fits here, unlike the sweeper.',
           style: 'async',
         },
         {
           from: 'rec',
           to: 'db',
-          label: 'occurrences due 09:00–10:00',
+          label: 'occurrences due 09:00 to 10:00',
           note: 'From each active job’s schedule and time zone it recomputes every occurrence that was due since its last completed pass, normally the last full hour, partition by partition. A pass never looks further back than the run rows are kept, about a day, nor before a job was created; after a longer gap it checks the older occurrences against the history instead.',
         },
         {
@@ -719,9 +738,14 @@ export const jobScheduler: Design = {
           pros: 'Complete isolation.',
           cons: 'Thousands of queues to poll and scale, most of them idle.',
         },
+        {
+          name: 'SQS fair queues on the shared queue',
+          pros: 'With the tenant as the message group, SQS hands out the messages of quiet tenants first while one tenant has a backlog, with no queue per tenant.',
+          cons: 'It does not limit how much one tenant consumes, so it reorders the wait but caps nothing.',
+        },
       ],
       choice:
-        'Quotas and caps, plus two priority classes. The API enforces per-tenant limits on pending jobs and on runs per minute, answering 429 above them. Workers cap concurrent runs per tenant and per job type, so a burst from one tenant waits in the queue instead of taking the pool. Critical jobs go to their own queue, polled with a larger weight. Runs over a cap are delayed, never dropped, and their lateness is visible per tenant.',
+        'Quotas and caps, plus two priority classes. The API enforces per-tenant limits on pending jobs and on runs due in the same minute, answering 429 above them. That quota is what bounds the claim burst, because dispatchers claim in due order: the share of one tenant in any minute stays far below the 50K a second the dispatchers clear. Workers cap concurrent runs per tenant and per job type, so a burst from one tenant waits instead of taking the pool. The cap is a counter in the jobs database, split over a few rows per tenant, picked by the run id, so its starts do not queue on one row: the transaction that starts a run takes a slot only while the counter is under the cap, and the update that finishes the attempt, or declares it lost, gives the slot back. Over the cap the run does not start. It goes back the way a retry does, without using up an attempt: one update marks it held with a deadline of now + delay + 30 s, then a delayed message replaces the one the worker deletes, and the delay grows with jitter from a few seconds to a minute. Held runs are delayed, never dropped: the time held extends their retry window and they are left out of start lateness, so they raise "Tenant over its cap" and not the alarms for late or stuck runs. Messages carry the tenant as their message group, so SQS fair queues keep a tenant that is under its cap but has a backlog from delaying the others. Critical jobs go to their own queue, polled with a larger weight.',
     },
     {
       question: 'What happens when the code of a job changes?',
@@ -765,7 +789,7 @@ export const jobScheduler: Design = {
         },
       ],
       choice:
-        'Checkpoints. A long job saves its position, such as the last account processed, with each heartbeat, keyed by run id. A retry reads the checkpoint and resumes there, and the work after it stays idempotent by run id. Cancellation rides on the heartbeat: its reply carries a stop flag, and the job stops at its next checkpoint. Every job type also has a hard timeout, after which the sweeper declares the attempt lost, heartbeats or not.',
+        'Checkpoints. A long job saves its position, such as the last account processed, with each heartbeat, keyed by run id; the write carries the attempt number and is rejected for a stale attempt. A retry reads the checkpoint and resumes there, and the work after it stays idempotent by run id. Cancellation rides on the heartbeat: its reply carries a stop flag, and the job stops at its next checkpoint. Every job type also has a hard timeout, after which the sweeper declares the attempt lost, heartbeats or not.',
     },
     {
       question: 'How do we keep jobs and their payloads safe?',
@@ -782,7 +806,7 @@ export const jobScheduler: Design = {
         },
       ],
       choice:
-        'Each calling service authenticates with its own identity, and every job row carries its owner, checked on create, read, pause and cancel. Payloads carry references such as a secret name, never the secret, and workers resolve them at run time. Each job type runs under its own role with least privilege, and payloads and history are encrypted at rest.',
+        'Each calling service authenticates with its own identity, and every job row carries its owner, checked on create, read, change, pause, resume, cancel and replay. Payloads carry references such as a secret name, never the secret, and workers resolve them at run time. Each job type runs under its own role with least privilege, and payloads and history are encrypted at rest.',
     },
   ],
   wrapUp:
@@ -802,7 +826,7 @@ export const jobScheduler: Design = {
       {
         property: 'One run per occurrence',
         promise:
-          'The scheduler creates a single run record for each (job id, scheduled time). The claim is a conditional update, the run table has a unique key on that pair, and the claim transaction checks the lease epoch of every partition it claims from, so two overlapping dispatchers cannot both fire the same occurrence.',
+          'The scheduler creates a single run record for each (job id, scheduled time). The claim locks the due rows and skips the ones another dispatcher has locked, the run table has a unique key on that pair, and the claim transaction checks the lease epoch of every partition it claims from, so two overlapping dispatchers cannot both fire the same occurrence.',
       },
       {
         property: 'Execution',
@@ -812,7 +836,7 @@ export const jobScheduler: Design = {
       {
         property: 'Accounting',
         promise:
-          'Every run ends in a recorded state: succeeded, dead-lettered after the maximum attempts, cancelled, or skipped by the catch-up policy. The retry window of a run is the longest it can take from its scheduled time to its last attempt: the maximum attempts times the hard timeout of the job type, plus the backoffs between them, plus 30 s of lost-worker detection and 30 s of dispatch deadline per attempt. A run still dispatched or running past its retry window raises the "Runs overdue or stuck" alarm, so no run disappears without a trace. The run record in the jobs database is the source of truth; the history is a copy of it, kept 30 days.',
+          'Every run ends in a recorded state: succeeded, dead-lettered after the maximum attempts, cancelled, or skipped by the catch-up policy. The retry window of a run is the longest it can take from its scheduled time to its last attempt: the maximum attempts times the hard timeout of the job type, plus the backoffs between them, plus 30 s of lost-worker detection and 30 s of dispatch deadline per attempt, plus any time the run was held by a concurrency cap. A run still dispatched or running past its retry window raises the "Runs overdue or stuck" alarm, so no run disappears without a trace. The run record in the jobs database is the source of truth; the history is a copy of it, kept 30 days.',
       },
     ],
     assumes: [
@@ -824,7 +848,7 @@ export const jobScheduler: Design = {
     ],
     doesNotGuarantee: [
       'Exactly-once execution. A worker can finish the side effect and die before recording the result, and the retry runs the job again.',
-      'An exact start time. The target is a start within a few seconds at P95; a dispatcher failover adds up to one lease period, and a burst larger than the worker pool adds queue time.',
+      'An exact start time. The target is a start within a few seconds at P95; a dispatcher failover adds a little over one lease period, a burst larger than the worker pool adds queue time, and a run over the cap of its tenant or job type waits for a slot.',
       'Ordering. Runs of different jobs start in any order, and a slow or retried run of a recurring job can overlap the next occurrence of the same job.',
       'That cancel stops a run in progress at once. Pause only prevents future claims; cancel with stopRunning stops a run at its next checkpoint, and a job that never checkpoints runs to its timeout.',
       'That every missed occurrence runs after an outage. That depends on the catch-up policy of the job; an occurrence it skips is recorded as a skipped run, not executed.',
@@ -834,7 +858,7 @@ export const jobScheduler: Design = {
     {
       scenario: 'A dispatcher dies while it holds the leases of a quarter of the partitions.',
       impact:
-        'Jobs in those partitions stop being claimed. Nothing is lost, because unclaimed jobs are still rows in the table, but they start up to one lease period late (about 10 s with a 10 s lease).',
+        'Jobs in those partitions stop being claimed. Nothing is lost, because unclaimed jobs are still rows in the table, but they start a little over one lease period late: the 10 s lease, plus the wait until another dispatcher next looks for expired leases.',
       detection:
         'The lease is not renewed. A per-partition metric, the age of the oldest due job that is still unclaimed, climbs toward its alarm threshold of 20 s, two lease periods, and crosses it if no dispatcher takes the lease; a normal takeover stays near one.',
       recovery:
@@ -887,10 +911,19 @@ export const jobScheduler: Design = {
       recovery:
         'Workers scale on queue depth, and for known peaks they are added ahead of time from the count of jobs due in the next minutes, which the due index already knows. A per-type concurrency cap and a run timeout keep one type from taking the whole pool. The backlog drains, in no particular order, and the system is left consistent, only late.',
     },
+    {
+      scenario: 'The work queue rejects sends, or the history store is unavailable.',
+      impact:
+        'With the queue down, claims still commit, so runs pile up in the dispatched state with no message and start late. Nothing is lost, because the run rows are the record. With the history down, runs still execute and finish, and only the copy of their attempts is missing; GET /jobs/{id}/runs still shows about the last day from the run rows.',
+      detection:
+        '"Lost dispatches" rises as the sweeper re-sends, and "Runs starting late" fires. A history outage shows in the error and throttle metrics of the table and does not page at once, because no run depends on it.',
+      recovery:
+        'Dispatchers, workers and the sweeper retry their sends with backoff, and the doubling wait of the sweeper keeps the re-sends from becoming a storm. Once the queue accepts sends, the dispatched runs drain as a burst. The daily replay copies the attempts that were not appended, from the attempt list on each run row, before those rows are dropped; while the history is still down, the rows are kept.',
+    },
   ],
   capacity: {
     assumptions: [
-      '100 million runs a day, from about 20 million recurring jobs and 30 million pending one-off jobs.',
+      '100 million runs a day: about 20 million recurring jobs that average 4 runs a day (80 million) and 20 million one-off jobs that fire each day, with about 30 million one-off jobs pending at any time.',
       'The busiest second is midnight UTC, with 50K jobs due at once.',
       'A run takes 2 s on average and is mostly waiting on I/O, so one worker holds about 50 runs at a time.',
       'A job row is about 1 KB with its payload; a run row, and a finished attempt in the history, are about 300 bytes each.',
@@ -915,25 +948,30 @@ export const jobScheduler: Design = {
       {
         label: 'Database writes',
         value:
-          '~5K rows/s average; ~100K in the peak second, then ~50K start and ~50K finish commits',
-        math: '4 row writes per run (claim, run record, start, finish) × 1,160/s ≈ 4,600/s. At the peak, 50,000 claims × 2 rows (job + run record) = 100,000 rows in 4 × 25 = 100 batched transactions. The 50,000 starts and 50,000 finishes that follow are one commit per run: the starts within a second or two, inside the 3 s of the lateness alarm because the 1,000 workers are already there, and the finishes about 2 s after them',
+          '~5K rows/s average; ~100K claim rows in the peak second, then ~50K starts and ~50K finishes in ~5K to 10K grouped commits a second',
+        math: '4 row writes per run (claim, run record, start, finish) × 1,160/s ≈ 4,600/s, plus one heartbeat write every 10 s for a run that lasts longer than that. At the peak, 50,000 claims × 2 rows (job + run record) = 100,000 rows in 4 × 25 = 100 batched transactions. The 50,000 starts and 50,000 finishes that follow are grouped: a worker starts the up to 10 runs of one ReceiveMessage in one statement and flushes finishes the same way, so the primary takes about 5,000 to 10,000 commits a second (50,000 ÷ 10 = 5,000 with full batches) instead of 50,000. The starts land within about two seconds, inside the 3 s of the lateness alarm because the 1,000 workers are already there, and the finishes about 2 s after them',
       },
       {
         label: 'Worker slots',
         value: '~2.3K average (~50 workers), ~50K at the peak (~1,000 workers)',
-        math: '1,160 runs/s × 2 s ≈ 2,300 concurrent ÷ 50 per worker ≈ 46. To start 50,000 runs within about a second, 50,000 slots ÷ 50 = 1,000',
+        math: '1,160 runs/s × 2 s ≈ 2,300 concurrent ÷ 50 per worker ≈ 46. To hold the 50,000 runs of the peak second at once, 50,000 slots ÷ 50 = 1,000',
       },
       {
         label: 'Storage',
         value: '~50 GB of jobs, ~30 GB of run rows, ~1 TB of history',
         math: '50M job rows × 1 KB = 50 GB. One day of run rows in the jobs database: 100M × 300 B = 30 GB. 100M runs × 1.1 attempts × 300 B ≈ 33 GB/day × 30 days ≈ 1 TB',
       },
+      {
+        label: 'History writes',
+        value: '~1.3K appends/s average, ~55K in the seconds after midnight',
+        math: '100M runs × 1.1 attempts ÷ 86,400 s ≈ 1,270/s. At the peak, 50,000 runs × 1.1 = 55,000 attempts end within a few seconds, about 43 times the average',
+      },
     ],
     implications: [
       'The peak is about 43 times the average, so every tier is sized or pre-scaled for the burst, and the lateness target is checked at midnight, not on a daily average.',
       'A single dispatcher that claims one row per transaction is 250 times too slow for the peak second. Four of them are still about 60 times too slow (800 claims a second), so partitions alone are not enough: claims are also batched, 500 rows per transaction, skipping locked rows.',
-      'The workload is write-heavy: each run costs about four row writes and almost no reads beyond the due poll. Read replicas do not help; the write throughput of the primary sets the limit. The 100K claim rows of the peak second fit in about 100 batched transactions (4 dispatchers × 25 batches), but each start and each finish is its own commit, so the primary also takes tens of thousands of small commits a second for the few seconds after midnight.',
-      'Jobs and their due index (about 50 GB and a few GB) fit one database shard with the index in memory, so polling stays cheap. Run rows stay in that database for about a day (about 30 GB), in daily partitions that are dropped once every run in them is finished and copied to the history. Dead-lettered runs are the exception: their rows move to a small table kept until the run is replayed or its 14 days in the dead-letter queue end, so a replay still finds its row. History is 20 times larger than the jobs and append-only, so it lives in its own append-friendly store, DynamoDB on AWS, and expires through a 30-day TTL.',
+      'The workload is write-heavy: each run costs about four row writes and almost no reads beyond the due poll. Read replicas do not help; the write throughput of the primary sets the limit. The 100K claim rows of the peak second fit in about 100 batched transactions (4 dispatchers × 25 batches), and starts and finishes are grouped per receive batch, which still leaves several thousand commits a second for the few seconds after midnight. Workers reach the writer through a connection pooler, a few connections each, so 1,000 workers do not become tens of thousands of sessions.',
+      'Jobs and their due index (about 50 GB and a few GB) fit one database shard with the index in memory, so polling stays cheap. Run rows stay in that database for about a day (about 30 GB), in daily partitions that are dropped once every run in them is finished and copied to the history. Dead-lettered runs are the exception: their rows move to a small table kept until the run is replayed or its 14 days in the dead-letter queue end, so a replay still finds its row. History is 20 times larger than the jobs and append-only, so it lives in its own append-friendly store, DynamoDB on AWS, and expires through a 30-day TTL. Its writes jump about 43 times at midnight, so the warm throughput of the table is checked against that peak and raised ahead of it if needed, and workers retry throttled appends; one that is still lost is filled in by the daily replay.',
       'Worker demand jumps 20 times in one second, faster than scaling on queue depth can react. The due index already knows how many jobs come due in the next minutes, so workers are added before the peak instead of after it.',
       'The partition count is fixed and much larger than the dispatcher count (for example 256 partitions for 4 dispatchers), so dispatchers can be added by moving leases, with no rehash of jobs.',
     ],
@@ -953,7 +991,7 @@ export const jobScheduler: Design = {
       {
         part: 'Jobs, runs and leases',
         service: 'Amazon Aurora PostgreSQL, one writer and a replica in another zone',
-        why: 'FOR UPDATE SKIP LOCKED, unique keys and one transaction for claim, run record, next run and lease epoch. Every commit is stored on a quorum of copies across three zones before it is acknowledged.',
+        why: 'FOR UPDATE SKIP LOCKED, unique keys and one transaction for claim, run record, next run and lease epoch. Every commit is stored on a quorum of copies across three zones before it is acknowledged. Workers connect through a pooler such as Amazon RDS Proxy.',
         watch:
           'CommitLatency, CommitThroughput, CPUUtilization, DatabaseConnections, Deadlocks; custom: oldest unclaimed due job per partition, published by the monitor task.',
       },
@@ -967,7 +1005,7 @@ export const jobScheduler: Design = {
         part: 'Work queue',
         service:
           'Two Amazon SQS standard queues, critical and standard; messages carry the run id and attempt number, never the payload',
-        why: 'At-least-once delivery with no throughput ceiling, a visibility timeout per message, and delays for backoff.',
+        why: 'At-least-once delivery with no throughput ceiling, a visibility timeout per message, delays for backoff, and fair queues when the tenant is sent as the message group.',
         watch:
           'ApproximateAgeOfOldestMessage, ApproximateNumberOfMessagesVisible, NumberOfMessagesSent against NumberOfMessagesDeleted.',
       },
@@ -990,13 +1028,13 @@ export const jobScheduler: Design = {
         part: 'Run history',
         service:
           'Amazon DynamoDB: job id as partition key, scheduled time and attempt as sort key, TTL of 30 days',
-        why: 'Append-only and twenty times larger than the jobs; one query answers GET /jobs/{id}/runs, and expired items delete themselves. The API merges into that answer the job’s run rows still in Aurora, about the last day, so a run in progress or a lost append still shows. It is a copy: the run record in Aurora is the source of truth, and a daily replay fills in any append that was lost, from the attempt list each run row keeps.',
+        why: 'Append-only and twenty times larger than the jobs; one query answers GET /jobs/{id}/runs, and expired items are deleted in the background, typically within a few days of their expiry, so reads filter out the ones already past it. The API merges into that answer the job’s run rows still in Aurora, about the last day, so a run in progress or a lost append still shows. It is a copy: the run record in Aurora is the source of truth, and a daily replay fills in any append that was lost, from the attempt list each run row keeps.',
         watch: 'WriteThrottleEvents and ConsumedWriteCapacityUnits, which jump at midnight.',
       },
       {
         part: 'Dead letters',
         service: 'An SQS dead-letter queue, with a CloudWatch alarm routed to the owning team',
-        why: 'Runs past their last attempt wait there with their error until the team fixes and replays them.',
+        why: 'Runs past their last attempt wait there with their error until the team fixes the cause and replays them through POST /jobs/{id}/runs/{runId}/replay.',
         watch:
           'Custom: runs dead-lettered, with job type and owner dimensions, emitted in the step that sends the dead letter and marks it as sent, by the worker or by the sweeper that repeats it. NumberOfMessagesSent on the dead-letter queue, which has only a queue name dimension, is the global backstop; ApproximateNumberOfMessagesVisible shows how many still wait for a replay.',
       },
@@ -1026,6 +1064,7 @@ export const jobScheduler: Design = {
       'An SQS message is at most 1 MiB and its visibility timeout at most 12 hours. Messages carry the run id and attempt number, never the payload, so the database stays the only copy of it, and long jobs extend their visibility while they heartbeat.',
       'SendMessageBatch takes at most 10 messages per call, so a claim of 500 runs is sent as 50 calls in parallel, and a queue keeps a message for at most 14 days, which bounds how long a dead letter can wait for a replay.',
       'An SQS message can be delayed for at most 15 minutes, so the retry backoff is capped at 15 minutes.',
+      'A standard queue allows about 120,000 messages in flight, received and not yet deleted. The 50K runs of the peak fit; a run held by a cap goes back as a delayed message, which is not in flight; at 10x the queues are split along with the database clusters.',
       'SQS standard queues deliver at least once and do not keep order, which the conditional start and the run id already handle.',
       'An Aurora failover takes tens of seconds, during which nothing can be claimed; the design treats it as a late start, not a loss.',
       'AWS Lambda stops a function after 30 minutes and long jobs can run for hours, so workers run on ECS; a job type that always finishes in seconds could use Lambda.',
@@ -1036,7 +1075,7 @@ export const jobScheduler: Design = {
       objective: 'Start on time',
       target: '95% of runs start within 5 s of their scheduled time, measured at midnight too',
       measure:
-        'Start lateness, the worker’s start time minus the scheduled time, with a due run that has not started, or a due job that is not yet claimed, counted at its current age. The monitor task computes it from the run records and the due index every minute.',
+        'Start lateness, the worker’s start time minus the scheduled time, with a due run that has not started, or a due job that is not yet claimed, counted at its current age. Runs that a tenant or job type cap held are left out and counted in "Tenant over its cap" instead. The monitor task computes it from the run records and the due index every minute.',
     },
     {
       objective: 'No lost jobs',
@@ -1079,7 +1118,7 @@ export const jobScheduler: Design = {
       metric:
         'Custom: runs still dispatched or running past their retry window, above zero, which is far inside the 0.1% the SLO allows; published by the monitor task, and missing data counts as breaching',
       meaning:
-        'A run neither finished nor was dead-lettered in time: it is stuck in a backed-up queue or behind a tenant cap, or the sweeper that should retry or dead-letter it is not running.',
+        'A run neither finished nor was dead-lettered in time: it is stuck in a backed-up queue, or the sweeper that should retry or dead-letter it is not running.',
     },
     {
       name: 'Lost dispatches',
@@ -1109,9 +1148,10 @@ export const jobScheduler: Design = {
     },
     {
       name: 'Tenant over its cap',
-      metric: 'Custom: runs delayed by a per-tenant concurrency cap for more than 5 minutes',
+      metric:
+        'Custom: runs held by a per-tenant or per-type concurrency cap for more than 5 minutes',
       meaning:
-        'One tenant is scheduling beyond its quota; its runs are late by design, and the others are protected.',
+        'One tenant, or one job type, has more runs due than its cap lets run at once; its runs are late by design, and the others are protected. Raise the cap or talk to the owner.',
     },
     {
       name: 'Scheduling API failing',
@@ -1128,16 +1168,16 @@ export const jobScheduler: Design = {
     },
   ],
   evolution: {
-    mvp: 'One database with a replica and one dispatcher with a warm standby, polling every second with batched claims. Workers pull runs straight from the runs table with a row lock that skips locked rows, so there is no separate queue, no partitions and no leases beyond the single leader. History stays in the same database. This is enough for a few hundred runs a second and keeps every guarantee except fast failover.',
+    mvp: 'One database with a replica and one dispatcher with a warm standby, polling every second with batched claims. Workers pull runs straight from the runs table with a row lock that skips locked rows, so there is no separate queue and no partitions. The only lease is the one of the leader, and its epoch is still checked inside every claim, so a standby that takes over fences the old leader. History stays in the same database. This is enough for a few hundred runs a second and keeps every guarantee except fast failover.',
     atScale: [
-      'At 10x (1 billion runs a day, 500K in the peak second) the primary cannot absorb the claim burst and the start and finish commits behind it. The jobs table is split across several database clusters by partition, each with its own dispatchers; history is already in its own store and scales by adding partitions to it.',
+      'At 10x (1 billion runs a day, 500K in the peak second) the primary cannot absorb the claim burst and the start and finish commits behind it. The jobs table is split across several database clusters by partition, each with its own dispatchers and its own work queues, which also keeps each queue under the roughly 120,000 messages a standard queue allows in flight; history is already in its own store and scales by adding partitions to it.',
       'At 10x the midnight spike is also worth flattening at the source: jobs that do not need the exact second opt into a jitter window, which spreads the claims and the worker demand over a minute.',
       'At 100x polling an index every second is the wrong shape. Jobs far in the future move to time-bucketed storage, and each partition loads the next few minutes into memory and fires from a timing wheel, with the bucket as the durable copy.',
-      'At 100x one tenant can swamp the rest, so queues, concurrency limits and worker pools are split per tenant or per priority class.',
+      'At 100x the shared worker pool and the two shared queues stop being enough isolation: the largest tenants get their own queue and worker pool, and the rest stay on the shared ones with the same caps.',
       'A second region is added as an independent scheduler that owns its own jobs. Jobs are copied to the other region asynchronously, so on a regional failure they are reassigned there with a higher epoch, minus the jobs and claims acknowledged in the last seconds of replication lag, which are lost or late. The failed region checks the epoch before it claims again, which keeps one owner per job; runs that were in flight can execute in both, harmless by run id.',
     ],
     firstBottleneck:
-      'The primary of the jobs database. Every run costs about four row writes on it, the burst concentrates the claims into one second, each start and finish right after it is its own commit, and inserts and deletes all land on the same end of the next-run index. Dispatchers, the queue and workers scale by adding machines; the primary does not, so it is the first thing to be split by partition.',
+      'The primary of the jobs database. Every run costs about four row writes on it, the burst concentrates the claims into one second, the starts and finishes right after it are still several thousand grouped commits a second, and inserts and deletes all land on the same end of the next-run index, which leaves dead rows there for autovacuum to keep up with. Dispatchers, the queue and workers scale by adding machines; the primary does not, so it is the first thing to be split by partition.',
     avoided: [
       'Exactly-once execution through distributed transactions with the systems a job calls. At least once with the run id as key gives the same effect; it would only be worth it for a target that cannot dedupe, and then a per-target outbox is the cheaper answer.',
       'In-memory timing wheels and delay queues. They give sub-second precision, but make cancel and reschedule hard; worth adding when jobs need precision below the one-second poll or polling becomes the bottleneck.',
