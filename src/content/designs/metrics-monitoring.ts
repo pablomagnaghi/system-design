@@ -20,7 +20,7 @@ export const metricsMonitoring: Design = {
       'A sample is stored once per series and timestamp, however many times its batch is retried or replayed.',
       'An accepted sample can be queried within 15 seconds for 99% of batches. A dashboard over recent hours answers within 1 second for 99% of queries, and a chart over months within 5 seconds.',
       'Raw 10-second samples are kept 15 days, 5-minute rollups 90 days and 1-hour rollups 13 months.',
-      'A page reaches the paging provider within 2 minutes of the moment a condition has held for its rule’s duration, and one firing of one rule pages one time, even with two evaluators working every rule.',
+      'For 99% of episodes a page reaches the paging provider within 2 minutes of the moment a condition has held for its rule’s duration. One firing of one rule is one incident at the provider, even with two evaluators working every rule: events are sent at least once and merged by the episode id.',
       'One tenant’s label mistake or heavy query cannot take ingestion, storage or alerting away from the others.',
       'The system does not rely on itself to say it is down: signals from outside it page when samples stop flowing or rules stop being evaluated.',
     ],
@@ -57,7 +57,7 @@ export const metricsMonitoring: Design = {
     {
       name: 'Block',
       description:
-        'An immutable object in block storage for one partition and one time window: compressed chunks per series, a label index and, in its metadata, the queue offset to resume from. Raw blocks cover 2 hours, 5-minute rollup blocks a day and 1-hour rollup blocks a calendar month.',
+        'An immutable object in block storage for one partition and one time window: compressed chunks per series, a label index and, in its metadata, the queue offset to resume from. Raw blocks cover 2 hours, 5-minute rollup blocks a UTC day and 1-hour rollup blocks a calendar month.',
     },
     {
       name: 'Alert rule',
@@ -97,7 +97,7 @@ export const metricsMonitoring: Design = {
       method: 'PUT',
       path: '/rules/{ruleId}',
       description:
-        'Creates or replaces a rule. The id is chosen by the caller and the body carries the version it replaces, checked by a conditional write, so a repeated or stale request changes nothing. Evaluators pick the change up within a minute.',
+        'Creates or replaces a rule. The id is chosen by the caller and the body carries the version it replaces, checked by a conditional write, so a repeated or stale request changes nothing. Evaluators pick the change up within a minute. DELETE removes a rule under the same version check, and GET /rules lists the tenant’s rules.',
     },
     {
       method: 'GET',
@@ -109,7 +109,7 @@ export const metricsMonitoring: Design = {
       method: 'PUT',
       path: '/silences/{silenceId}',
       description:
-        'Creates or replaces a silence. The caller’s id is the idempotency key. A page for a silenced rule is held, and sent when the silence ends if the rule still fires. While it is held, its episode is not counted as unsent and is not escalated.',
+        'Creates or replaces a silence. The caller’s id is the idempotency key. A page for a silenced rule is held, and sent when the silence ends if the rule still fires. While it is held, its episode is not counted as unsent and is not escalated. DELETE ends a silence early, and a page it held then leaves as it would at the silence’s own end.',
     },
     {
       method: 'PUT',
@@ -277,7 +277,7 @@ export const metricsMonitoring: Design = {
         narration:
           'The gateway writes each accepted batch as one record to a replicated, partitioned queue and answers 200 only when the queue confirms the record is on at least two of its three replicas, each in another Availability Zone. The partition is a hash of tenant and agent, so one host always lands on the same one of 200 partitions. The queue keeps 24 hours of records.',
         tradeoff:
-          'The queue is the one durable write in the request, so there is nothing to lose after the 200 and storage can be slow, restarted or down for hours while agents keep getting their answer. It costs a cluster to run, about 52 TB of disk, and a second or two between the 200 and the first query that sees the sample. Writing straight to storage nodes would be faster to query and would push every storage hiccup back to 100,000 agents.',
+          'The queue is the one durable write in the request, so nothing after the 200 has to succeed for the batch to exist, and storage can be slow, restarted or down for hours while agents keep getting their answer. It costs a cluster to run, about 52 TB of disk, and a second or two between the 200 and the first query that sees the sample. Writing straight to storage nodes would be faster to query and would push every storage hiccup back to 100,000 agents.',
         nodes: ['gateway', 'queue'],
         travel: [['gateway', 'queue']],
         short: 'Queue',
@@ -364,7 +364,7 @@ export const metricsMonitoring: Design = {
       {
         title: 'Roll up and expire',
         narration:
-          'A compactor reads the raw blocks of each partition and writes two coarser tiers back to block storage: a 5-minute block per day and a 1-hour block per calendar month. Each rollup point keeps the minimum, maximum, sum, count and last value of its interval. Storage rules then expire raw blocks after 15 days, 5-minute blocks after 90 days and 1-hour blocks after 395 days. The year-long chart now reads 17.5 million points.',
+          'A compactor reads the raw blocks of each partition and writes two coarser tiers back to block storage: a 5-minute block per day and a 1-hour block per calendar month. Each rollup point keeps the minimum, maximum, sum, count and last value of its interval. Storage rules then expire raw blocks after 15 days, 5-minute blocks after 90 days and 1-hour blocks after 395 days. The year-long chart now reads between about 20 and 52 million points where it read 6.3 billion samples: 1-hour points for every complete month, and the month in progress still at 5 minutes and the last day raw.',
         tradeoff:
           'Three tiers hold 13 months in about 48 TB, a tenth of the raw figure, and keeping minimum and maximum means a spike still shows on a yearly chart. Detail older than 15 days is gone for good, and an average of percentiles would be wrong, so latency is stored as histogram buckets, which are counters and add up correctly at any resolution.',
         nodes: ['blocks', 'compactor'],
@@ -376,7 +376,7 @@ export const metricsMonitoring: Design = {
           errorRate: '0.01%',
           custom: [
             { label: 'Stored, 13 months', value: '48 TB' },
-            { label: 'Year chart reads', value: '17.5M points' },
+            { label: 'Year chart reads', value: '20M to 52M points' },
           ],
         },
         load: { blocks: 30, compactor: 40 },
@@ -579,7 +579,7 @@ export const metricsMonitoring: Design = {
           from: 'query',
           to: 'node',
           label: 'select series since 13:00, 200 partitions',
-          note: 'One call per storage node, 50 in all, each covering the four partitions that node holds, sent to the replica set in the task’s own zone first. A node that is more than about 10 seconds behind the end of its log, replaying or stalled, answers not ready, and the task asks the node of the other set. Each node finds the matching series in its label index and returns their samples. The two windows this part of the range falls in, 12:00 and 14:00, have no block yet, so the nodes are its only source. With a cold cache, the hours before 12:00 would be read from the listed blocks of their windows and merged with whatever the nodes still hold.',
+          note: 'One call per storage node, 50 in all, each covering the four partitions that node holds, sent first to the replica set in the task’s own zone when there is one. A node that is more than about 10 seconds behind the end of its log, replaying or stalled, answers not ready, and the task asks the node of the other set. Each node finds the matching series in its label index and returns their samples. The two windows this part of the range falls in, 12:00 and 14:00, have no block yet, so the nodes are its only source. With a cold cache, the hours before 12:00 would be read from the listed blocks of their windows and merged with whatever the nodes still hold.',
         },
         {
           from: 'node',
@@ -609,7 +609,7 @@ export const metricsMonitoring: Design = {
       title: 'A chart over a year, from rollups',
       kind: 'sync',
       summary:
-        'A capacity chart asks for a year at one point per pixel. The step is about 9 hours, so the query reads 1-hour rollup blocks, 17.5 million points in place of 6.3 billion raw samples.',
+        'A capacity chart asks for a year at one point per pixel. The step is about 9 hours, so the query reads 1-hour rollup blocks for every complete month, 5-minute blocks for the month in progress and raw samples for the last day: 20 to 52 million points in place of 6.3 billion raw samples.',
       runsOn: 'Query service on Amazon EKS → Amazon ElastiCache → Amazon S3',
       participants: [
         { id: 'dash', label: 'Dashboard', service: 'Browser' },
@@ -641,19 +641,19 @@ export const metricsMonitoring: Design = {
           from: 'query',
           to: 's3',
           label: 'ranged GET: label index, then chunks, 12 monthly blocks × 200 partitions',
-          note: 'The index section for the metric name gives the positions of the matching series, about 10 per partition, and one or two ranged reads fetch their chunks. 2,400 blocks are read in parallel.',
+          note: 'The index section for the metric name gives the positions of the matching series, about 10 per partition, and one or two ranged reads fetch their chunks. 2,400 monthly blocks are read in parallel, 17.5 million points at most.',
         },
         {
           from: 'query',
           to: 's3',
           label: 'the current month: daily 5-minute blocks',
-          note: 'The month in progress has no 1-hour block yet, so its days are read from 5-minute blocks, up to 31 per partition, and reduced to hours on the fly. This is the slow part of a cold year-long query.',
+          note: 'The month in progress has no 1-hour block yet, so its days are read from 5-minute blocks, up to 31 per partition, and reduced to hours on the fly. This is the slow part of a cold year-long query: at the end of a month it is 6,000 blocks and 2,000 × 288 × 30 = 17.3 million points, more than all the complete months together.',
         },
         {
           from: 'query',
           to: 'node',
           label: 'today: raw samples',
-          note: 'The day in progress has no rollup. Its windows that already have a block are read from raw blocks and the newest hours from storage nodes, merged and reduced the same way.',
+          note: 'The day in progress has no rollup. Its windows that already have a block are read from raw blocks and the newest hours from storage nodes, merged and reduced the same way. A day is rolled up about 2 hours after it ends, so this part is up to 26 hours: 2,000 × 360 × 26 = 18.7 million samples.',
         },
         {
           from: 'query',
@@ -666,7 +666,7 @@ export const metricsMonitoring: Design = {
           from: 'query',
           to: 'dash',
           label: '200, about 1,000 points per series',
-          note: 'Around 2 seconds cold and well under a second from the cache. Asking for a year at a 10-second step is refused: raw samples exist for 15 days.',
+          note: 'Around 2 seconds cold early in a month, when nearly everything comes from the 2,400 monthly blocks, and several seconds at its end, when about 11,000 objects are read with two or three ranged reads each. Such a load can pass the 5-second target; it happens once per chart and day and is part of the 1% the target allows. From the cache it is well under a second. Asking for a year at a 10-second step is refused: raw samples exist for 15 days.',
           style: 'reply',
         },
       ],
@@ -1003,7 +1003,7 @@ export const metricsMonitoring: Design = {
           from: 's3',
           to: 's3',
           label: 'lifecycle: expire raw/ at 15 days, 5m/ at 90, 1h/ at 395',
-          note: 'Retention is three storage rules, not a job of ours. A rollup that is late only makes a long query read a finer tier, as long as it arrives before the finer tier expires: a daily block has 15 days and a monthly block at least 59. A fourth rule removes the parts of uploads that were never completed, after one day.',
+          note: 'Retention is three storage rules, not a job of ours. A rollup that is late only makes a long query read a finer tier, as long as it arrives before the finer tier expires: a daily block has 15 days, because days are cut in UTC and a raw block expires at the first midnight UTC that is 15 days after its upload, and a monthly block at least 59. A fourth rule removes the parts of uploads that were never completed, after one day.',
         },
       ],
     },
@@ -1178,7 +1178,7 @@ export const metricsMonitoring: Design = {
         },
       ],
       choice:
-        'A dedicated query pool for the evaluators, with reserved capacity on the storage nodes. Rules read only the last minutes, which are always in memory, so they never wait on block storage or on the cache. A query touches every partition, so when any one partition has no ready node, no rule is evaluated for that minute and each keeps its state; none of them guesses.',
+        'A dedicated query pool for the evaluators, with reserved capacity on the storage nodes. Rules read only the last minutes, which are always in memory, so they never wait on block storage or on the cache. A query touches every partition, so when any one partition has no ready node, no rule is evaluated for that minute and each keeps its state; none of them guesses. Letting a rule run when its tenant has no series on the unready partitions was weighed and left out: a node pair holds 4 partitions and an average tenant spreads 500 hosts over the 200 by hash, so about 1 tenant in 24,000 is absent from all four (0.98 to the power of 500), and with both nodes of a partition down nobody holds the count that would say so. The cure is the tenant subsets of the 10x step.',
     },
     {
       question: 'Who owns an alert’s state change?',
@@ -1321,7 +1321,7 @@ export const metricsMonitoring: Design = {
     ],
     assumes: [
       'The queue does not elect a replica that is out of sync as leader: unclean leader election is turned off, the topic has three replicas and needs two in sync, and producers wait for all in-sync replicas.',
-      'The clocks of gateways and queue brokers agree within a minute. The 70-minute close of a window is the 1-hour late limit plus 10 minutes for that difference and for a slow produce, and the resume offset is taken 10 minutes before a window’s end for the same reason.',
+      'The clocks of gateways and queue brokers agree within a minute. The 70-minute close of a window is the 1-hour late limit plus 10 minutes for that difference and for a slow produce, and the resume offset is taken 10 minutes before a window’s end for the same reason. Outside a replay, a sample that reaches a node for a window it has already uploaded, which can only happen if this breaks, is dropped and counted by reason.',
       'Every partition receives records continuously, since a window is closed when a record with a late enough append time is read. With about 500 hosts per partition this holds.',
       'Evaluators’ clocks are within a few seconds of true time. A rule’s minute is evaluated 30 seconds after its mark by the evaluator’s clock, and about 22 of those seconds are already spent on the agent’s interval, the pipeline and the lag of a ready node.',
       'Block storage offers a put that fails if the object exists and lists an object as soon as its upload has finished.',
@@ -1350,6 +1350,7 @@ export const metricsMonitoring: Design = {
       'One page per outage. Two rules that fire for the same cause are two pages, and an episode that closes and opens again after its 5 quiet minutes is a new page.',
       'That a resolve event arrives. It is tried every minute for an hour, or until the rule opens a new episode, which takes the one episode the row holds; after that the incident stays open at the provider until a person closes it. The same holds for a rare late page: an evaluator that stalls for more than 10 seconds between reading a row and sending can deliver the page of an episode that the other evaluator has just closed unsent.',
       'That a silence recalls a page already sent, or takes effect in under a minute.',
+      'Read availability or write acceptance through a second failure while an Availability Zone is out. Each partition then has one storage node and exactly two in-sync replicas: a restart in the surviving set stops queries and rules for 9 to 23 minutes, and one more broker failure refuses writes on that broker’s partitions.',
       'Survival of the home region. The watchdog reports a regional outage from the second region, but the system itself runs in one.',
     ],
   },
@@ -1380,6 +1381,16 @@ export const metricsMonitoring: Design = {
         'UnderMinIsrPartitionCount above 0 and OfflinePartitionsCount above 0, from the queue service, and the write error ratio on the load balancer. The heartbeat sees it only if the canary’s partition is one of them.',
       recovery:
         'The managed service replaces the broker and its replicas catch up. Agents send what they kept, live batches first. An outage of the partition of up to 30 minutes leaves no gap; a longer one leaves a hole for part of its duration.',
+    },
+    {
+      scenario:
+        'An Availability Zone is lost, one that holds a storage replica set: four brokers, a third of the gateway and query pods and perhaps an evaluator set go with it.',
+      impact:
+        'Every queue partition has a replica there. Produces stall as in a broker failure, up to 30 seconds while the lost followers leave the in-sync set and the lost leaders are replaced, and agents send again; after that every partition has exactly its two in-sync replicas, so one more broker failure answers 503 for the 50 partitions that broker holds. Queries and rules run on the surviving replica set with no spare: each node takes 800 calls a second in place of 400, as it does whenever its pair restarts, and a restart of any of its 50 pods makes every query partial and stops every rule for 9 to 23 minutes. A lost evaluator set leaves the other to claim every minute, 10 seconds later where it runs second. Until the gateway pods are replaced in the other zones, 27 tasks carry 370 batches a second each, of the 500 planned, and a tenant’s local buckets add up to two thirds of its limit, which is its steady rate, so some batches get a 429 and are sent again.',
+      detection:
+        'Write errors pages within minutes, on the stalled produces. After that the paths work, so the heartbeat keeps arriving and nothing else pages: UnderReplicatedPartitions is above 0 on every surviving broker, MaxOffsetLag of the lost set’s consumer group grows by 50 records a second, service_number_of_running_pods falls by a zone’s share, and A replica set is behind opens its ticket at 45 minutes.',
+      recovery:
+        'The brokers return only with the zone, so the queue stays at its minimum until then. The storage set has no volumes and can run in the third zone, but a StatefulSet does not replace pods on nodes it cannot reach, so an operator points the set at that zone and deletes the old pods by force. A copy that was only cut off and still runs does no harm: samples are identified by series and timestamp and a block is a conditional put. The pods come back 5 at a time, which keeps their replay at 200 MB/s on the 8 brokers left, between 1.5 and 4 hours for the set. Deploys of the surviving set are frozen until then.',
     },
     {
       scenario: 'Block storage refuses uploads for hours.',
@@ -1451,7 +1462,7 @@ export const metricsMonitoring: Design = {
       detection:
         'Queries refused by reason and tenant, from the query service, and the dashboard latency alarms if the limits were set too high.',
       recovery:
-        'The query is refused before it runs if its range and step need more points than the cap, and stopped when it has read 50 million samples or run 30 seconds. It holds one of its tenant’s slots meanwhile, so only that tenant has fewer slots left and gets 429 sooner; other tenants do not.',
+        'The query is refused before it runs if its range and step need more points than the cap, and stopped when it has read 100 million samples or run 30 seconds. It holds one of its tenant’s slots meanwhile, so only that tenant has fewer slots left and gets 429 sooner; other tenants do not.',
     },
   ],
   capacity: {
@@ -1500,7 +1511,7 @@ export const metricsMonitoring: Design = {
       {
         label: 'Rollup tiers',
         value: '20.7 TB of 5-minute points, 7.6 TB of 1-hour points',
-        math: '100M series × 288 points × 8 B = 230 GB a day × 90 days = 20.7 TB. 100M × 24 × 8 B = 19.2 GB a day × 395 days = 7.6 TB.',
+        math: '100M series × 288 points × 8 B = 230 GB a day × 90 days = 20.7 TB. 100M × 24 × 8 B = 19.2 GB a day × 395 days = 7.6 TB. Lifecycle counts from a block’s creation, and a monthly block is created when its month ends, so up to 14 months of 1-hour points exist at once: 19.2 GB × 425 days = 8.2 TB.',
       },
       {
         label: 'Compactor',
@@ -1510,17 +1521,17 @@ export const metricsMonitoring: Design = {
       {
         label: 'Thirteen months stored',
         value: '~48 TB, against 512 TB all raw',
-        math: '19.4 + 20.7 + 7.6 = 47.7 TB. Raw for 395 days: 1.3 TB × 395 = 512 TB.',
+        math: '19.4 + 20.7 + 7.6 = 47.7 TB, and 48.3 TB while a fourteenth monthly block is present. Raw for 395 days: 1.3 TB × 395 = 512 TB.',
       },
       {
         label: 'A year-long chart',
-        value: '17.5M points, not 6.3B samples',
-        math: 'Raw: 2,000 series × 3.15M samples a year = 6.3 billion × 1.5 B = 9.5 GB. At 1 hour: 2,000 × 8,760 = 17.5M points × 8 B = 140 MB.',
+        value: '20M to 52M points, not 6.3B samples',
+        math: 'Raw: 2,000 series × 3.15M samples a year = 6.3 billion × 1.5 B = 9.5 GB. All at 1 hour it would be 2,000 × 8,760 = 17.5M points × 8 B = 140 MB, but the month in progress is read at 5 minutes and the last day raw. Early in a month: 17.5M + one day at 5 minutes, 0.6M, + 2 hours raw, 1.4M = about 20M. At worst, in the first hours of a new month: 334 days at 1 hour, 16.0M, + 30 days at 5 minutes, 2,000 × 288 × 30 = 17.3M, + 26 hours raw, 2,000 × 360 × 26 = 18.7M, = 52M, under the 100M at which a query is stopped. Objects then: (12 monthly + 30 daily + 13 raw) × 200 partitions = 11,000.',
       },
       {
         label: 'Query load',
         value: '800 queries a second, 400 calls a second per storage node',
-        math: 'Dashboards: 500 × 18 panels ÷ 30 s = 300/s. Rules: 30,000 ÷ 60 s = 500/s, a steady rate and not a burst, because each rule runs at its own second of the minute. Each asks one node per partition, 50 nodes: 800 × 50 = 40,000 calls/s ÷ 100 nodes = 400.',
+        math: 'Dashboards: 500 × 18 panels ÷ 30 s = 300/s. Rules: 30,000 ÷ 60 s = 500/s, a steady rate and not a burst, because each rule runs at its own second of the minute. Each asks one node per partition, 50 nodes: 800 × 50 = 40,000 calls/s ÷ 100 nodes = 400. The alert pool’s 10 pods run 500 ÷ 10 = 50 rule queries a second each, 2,500 node calls; the dashboard pool’s 20 run 300 ÷ 20 = 15, 750 node calls.',
       },
       {
         label: 'Rule state',
@@ -1546,11 +1557,11 @@ export const metricsMonitoring: Design = {
     implications: [
       'Active series, not samples per second, size the storage tier: every 2 million series is one node in each replica set. That is why cardinality has a hard per-tenant limit and sample rate only a soft one.',
       'At 200 MB a second the queue is the largest thing to run after the storage nodes. Twenty-four hours of retention is chosen against the worst replay of 205 minutes and leaves about 20 hours to repair a storage outage before accepted data would age out.',
-      'Raw detail for 13 months would cost ten times the storage and make a yearly chart read 360 times more points, so tiers are not an optimization here: they are what makes the retention requirement affordable.',
+      'Raw detail for 13 months would cost ten times the storage and make a yearly chart read 120 to 300 times more points, so tiers are not an optimization here: they are what makes the retention requirement affordable.',
       'Rules are the larger query load, 500 a second against 300 from dashboards, and they are the ones that must not wait. That is the arithmetic behind a query pool of their own.',
       'Every query touches all 200 partitions because a batch is one record keyed by host. At 400 calls a second per node this is fine; at ten times the partitions it is the first thing to change.',
       'The second storage node per partition buys 23 minutes of read availability per restart, not durability. It is the 50 nodes to drop first if dashboards and rules could tolerate gaps, which rules cannot.',
-      'A write per rule per minute is 500 a second, which is 500 write units while rows stay under 1 KB, an eighth of what a new on-demand table sustains, so the simplest claim, one row per rule, is affordable.',
+      'A write per rule per minute is 500 a second, which is 500 write units while rows stay under 1 KB, an eighth of what a new on-demand table sustains, and 20 units for the rare row that holds 200 instances in about 20 KB, so the simplest claim, one row per rule, is affordable.',
     ],
   },
   infrastructure: {
@@ -1665,7 +1676,7 @@ export const metricsMonitoring: Design = {
       'Amazon S3 gives strong read-after-write consistency: a GET or a LIST started after a successful PUT sees the object. That is what lets a block list be trusted.',
       'Amazon S3 supports at least 3,500 writes and 11,000 GET or HEAD requests a second per partitioned prefix and scales gradually beyond that, answering 503 Slow Down while it does. Keys start with the tier and the partition number, 600 prefixes that are all in steady use.',
       'A multipart upload has at most 10,000 parts of 5 MiB to 5 GiB each. A 2.9 GB monthly block fits in a few dozen parts.',
-      'S3 Lifecycle removes an expired object asynchronously, possibly some time after its expiration date, and does not charge for the storage after that date. Retention is therefore "at least", never "exactly".',
+      'S3 Lifecycle counts the days from an object’s creation and rounds the result up to the next midnight UTC. It removes an expired object asynchronously, possibly some time after that date, and does not charge for the storage after it. Retention is therefore "at least", never "exactly".',
       'S3 request metrics are opt-in and arrive at 1-minute intervals after some delay; the storage metrics arrive once a day.',
       'A DynamoDB item is at most 400 KB, attribute names included. A rule keeps at most 200 pending or firing instances in its row; a rule that matches more is reported as too broad and pages as one episode.',
       'A new on-demand DynamoDB table sustains 4,000 writes a second and a partition 1,000 write units a second; rule state takes 500 writes a second spread over 30,000 keys. One write unit covers an item of up to 1 KB, so the 500 writes are 500 units only while rows stay that small; a rule with many pending or firing instances has a larger row and costs more units per write.',
