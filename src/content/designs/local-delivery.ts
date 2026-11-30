@@ -21,9 +21,10 @@ export const localDelivery: Design = {
       'Scale: 20,000 stores in 30 cities and 300 delivery zones, about 5,000 items each. 1 million orders a day, 40 a second at the dinner peak, and surges to 80 a second for up to an hour. About 100 catalog requests per order, 4,000 a second at peak.',
       'Couriers: 75,000 online at the dinner peak, each sending a position every 5 seconds, 15,000 a second.',
       'Charging: each order has at most one hold and is charged at most once, never above the held amount, and only after delivery. A cancelled order has its hold released.',
+      'Confirmation: 99% of placed orders have their hold answered, approved or declined, within 30 seconds, over 28 days. A hold not answered within 10 minutes cancels the order with its stock returned.',
       'Assignment: an order has at most one courier at a time, and a courier has at most one open offer and at most two orders.',
       'Courier wait: an order the store accepted has a courier within 15 minutes, or it is cancelled with its hold released. 99% have one within 10 minutes, over 28 days.',
-      'Positions: matching uses positions at most 20 seconds old, and 99% of tracking answers carry a position at most 15 seconds old, over 28 days.',
+      'Positions: searches use positions at most 20 seconds old, and 99% of tracking answers carry a position at most 15 seconds old, over 28 days.',
       'Stock: an order is never accepted beyond a line’s recorded stock. The shelf can differ from the record, and 98% of order lines are supplied in full, over 28 days.',
       'API: 99.9% of requests answered within 500 ms and without a 5xx, over 28 days; courier positions have their own load balancer and are covered by the live position objective instead. Losing one of three Availability Zones keeps every objective.',
     ],
@@ -99,13 +100,31 @@ export const localDelivery: Design = {
       method: 'POST',
       path: '/orders/{id}/cancel',
       description:
-        'The customer cancels until pickup. Repeating it answers 200 with the cancelled order; after pickup it is a 409.',
+        'The customer cancels until pickup. In authorizing it answers 409 until the hold is answered, and the app retries a few seconds later. Repeating it answers 200 with the cancelled order; after pickup it is a 409.',
     },
     {
       method: 'POST',
       path: '/orders/{id}/accept · /reject · /ready',
       description:
         'Store staff. Accept carries readyInMinutes; ready carries the quantity supplied per line. Each is a conditional write on the status it leaves, so a repeat answers 200 from the row.',
+    },
+    {
+      method: 'GET',
+      path: '/stores/me/orders',
+      description:
+        'Store staff, every 10 seconds. The store’s open orders from the byStore index, from awaiting_store until pickup or cancel; the store comes from the token. An order that leaves the list without a pickup was cancelled: the tablet reads it once and shows it as cancelled.',
+    },
+    {
+      method: 'POST',
+      path: '/stores/me/stock/receive · /write-off · /count',
+      description:
+        'Store staff or the store’s system. Body: up to 25 items, each its own conditional write, answered per item. Receive and write-off carry a quantity and add to or subtract from available, the write-off only if available covers it. Count carries the units on the shelf and the ver read; it writes available as the count minus held only if ver is unchanged, otherwise that item answers 409 and the tablet reads it again.',
+    },
+    {
+      method: 'POST',
+      path: '/stores/me/pause · /resume',
+      description:
+        'Store staff. A conditional write on the store’s status. A paused store refuses new orders at once, because the order transaction requires status open, and leaves store lists within 60 seconds, when catalog tasks reload.',
     },
     {
       method: 'POST',
@@ -441,7 +460,7 @@ export const localDelivery: Design = {
       {
         title: 'A rainy Friday dinner',
         narration:
-          'Orders jump to 80 a second for an hour while couriers stay at 75,000, enough for about 62 a second, counting half the orders as paired. Searches start to come back empty. The dispatcher counts searches and empty searches per zone and minute in the live store, and the Catalog and Order APIs read those counts every 10 seconds; above 50% empty in the last 2 minutes the catalog adds 10 minutes to the zone’s estimates and marks it busy, and above 80% the zone takes no new orders until it falls under 60%. A waiting order is searched again every 15 seconds and costs no table writes. A second order from the same store, with a drop-off within 2 km of the first, is offered to the courier already heading there. An order with no courier after 15 minutes is cancelled and its hold released.',
+          'Orders jump to 80 a second for an hour while couriers stay at 75,000, enough for about 62 a second, counting half the orders as paired. Searches start to come back empty. The dispatcher counts searches and empty searches per zone and minute in the live store, and the Catalog and Order APIs read those counts every 10 seconds; above 50% empty in the last 2 minutes the catalog adds 10 minutes to the zone’s estimates and marks it busy, and above 80% the zone takes no new orders until it falls under 60%. A waiting order is searched again every 15 seconds and costs no table writes. A second order from the same store, with a drop-off within 2 km of the first, is offered to the courier already heading there, only if that courier still holds that one order, not yet picked up, and no open offer. An order with no courier after 15 minutes is cancelled and its hold released.',
         tradeoff:
           'Taking every order and letting them queue would fill the 15-minute cancellations with food already packed. Refusing at the door costs sales the business could have made later, and the pressure figure is approximate and best effort. Pairing orders makes the second one 5 to 10 minutes later than a courier of its own, and gives the courier two drops for one pickup.',
         nodes: ['customer', 'catalog', 'orders', 'dispatch', 'live', 'db'],
@@ -495,9 +514,9 @@ export const localDelivery: Design = {
       {
         title: 'A zone goes down',
         narration:
-          'An Availability Zone is lost at the dinner peak. 8 of 24 Order API tasks go, and 16 carry 7,250 requests a second at 45%; 10 of 15 catalog tasks carry 4,000 at 40%; 6 of 9 location tasks carry 15,000 positions at 83%. Every connection through that zone’s load balancer nodes breaks, and the apps retry. Live store primaries in the zone fail over to replicas in seconds, and positions written in those seconds are lost; couriers send new ones 5 seconds later. One of the two sweepers goes, and the other keeps claiming without a gap. The catalog and Order API tasks that remain keep reading zone pressure from the live store every 10 seconds. The tables and queues are regional.',
+          'An Availability Zone is lost at the dinner peak. 8 of 24 Order API tasks go, and 16 carry 7,250 requests a second at 45%; 10 of 15 catalog tasks carry 4,000 at 40%; 6 of 9 location tasks carry 15,000 positions at 83%. Every connection through that zone’s load balancer nodes breaks, and the apps retry. Live store primaries in the zone fail over to replicas in seconds, and positions written in those seconds are lost; couriers send new ones 5 seconds later. The two sweepers run in different zones, so at most one goes, and the other keeps claiming without a gap. The catalog and Order API tasks that remain keep reading zone pressure from the live store every 10 seconds. The tables and queues are regional.',
         tradeoff:
-          'Running a third more API and location tasks than the peak needs is the price of a zone loss without late answers, and the same margin carries deploys, which start new tasks before stopping old ones. Two sweepers cost a few claims that lose their condition; one would leave holds and offers waiting while it restarts.',
+          'Keeping a third of every API and location fleet spare, half again as many tasks as two zones need for the surge, is the price of a zone loss without late answers, and the same margin carries deploys, which start new tasks before stopping old ones. Two sweepers cost a few claims that lose their condition; one would leave holds and offers waiting while it restarts.',
         nodes: ['customer', 'courier', 'locs', 'catalog', 'orders', 'live', 'db', 'sweeper'],
         travel: [
           ['courier', 'locs'],
@@ -813,7 +832,7 @@ export const localDelivery: Design = {
           from: 'api',
           to: 'db',
           label:
-            'c3 declines: TransactWriteItems o80 REMOVE offerTo, ADD tried c3 IF offerTo = c3 AND offerSeq = 1; c3 REMOVE offerOrderId IF offerSeq = 1',
+            'c3 declines: TransactWriteItems o80 REMOVE offerTo, ADD tried c3 IF offerTo = c3 AND offerSeq = 1; c3 REMOVE offerOrderId IF offerOrderId = o80 AND offerSeq = 1',
           note: 'No message is sent: the dispatcher looks at the order every 5 seconds while an offer is open, so a decline is picked up within 5 seconds and there is no second write to lose.',
         },
         {
@@ -1082,7 +1101,7 @@ export const localDelivery: Design = {
           to: 'db',
           label:
             'o95 from s4471: Query byStore s4471 → o88 with c12, not picked up, and its drop-off from the projection; offer o95 to c12 IF size(orders) = 1 AND size(toPickUp) = 1 AND pickupStoreId = s4471 AND attribute_not_exists(offerOrderId)',
-          note: 'o95’s drop-off is 1.4 km from o88’s, under 2 km, and both are ready within 10 minutes of each other. c12 accepts and carries both; a courier holds at most two orders.',
+          note: 'o95’s drop-off is 1.4 km from o88’s, under 2 km, and both are ready within 10 minutes of each other. c12’s accept repeats size(toPickUp) = 1 and the store next to offerSeq, so an accept after c12 picked up o88 gets 409 and nobody rides back to the store; here it passes and c12 carries both. A courier holds at most two orders.',
         },
         {
           from: 'sweeper',
@@ -1095,7 +1114,7 @@ export const localDelivery: Design = {
           to: 'db',
           label:
             'TransactWriteItems: o97 SET cancelled (no courier), payment void_pending, dueAt now, dueKind void, REMOVE offerTo, storeOpen, ADD offerSeq 1 IF status = :readStatus AND attribute_not_exists(courierId) AND offerSeq = :read; an open offer’s courier REMOVE offerOrderId IF offerOrderId = o97 AND offerSeq = :read; only if it read preparing, stock back and store ADD open -1 (packing already gave the slot back)',
-          note: 'An accept that lands first wins, and the deadline job then deletes itself. Otherwise the customer is told, the void follows through the sweeper, and the store is told not to hand the bag to anyone.',
+          note: 'An accept that lands first wins, and the deadline job then deletes itself. Otherwise the void follows through the sweeper and the customer’s app shows the cancel on its next read of the order. The order leaves the store’s list on the tablet’s next poll, within 10 seconds, and the tablet shows an order that left without a pickup as cancelled, so the bag is handed to nobody.',
         },
       ],
     },
@@ -1151,7 +1170,7 @@ export const localDelivery: Design = {
           to: 'db',
           label:
             'UpdateItem o110 SET status exception, dueAt = now + 4 h, dueKind exception IF status = picked_up AND courierId = c60',
-          note: 'The goods are with c60, so nobody else can bring them. The customer is told and an agent decides: a new order from the store, or a cancel with the hold released. No capture happens in exception, and an order still in exception after 4 hours is parked and counted. The agent’s resolution frees the courier row and, for an order that never left the store, returns the held units and gives back the store slot.',
+          note: 'The goods are with c60, so nobody else can bring them. The customer’s app shows the exception on its next read of the order, and an agent decides: a new order from the store, or a cancel with the hold released. No capture happens in exception, and an order still in exception after 4 hours is parked and counted. The agent’s resolution frees the courier row and, for an order that never left the store, returns the held units and gives back the store slot.',
         },
       ],
     },
@@ -1199,7 +1218,7 @@ export const localDelivery: Design = {
         },
       ],
       choice:
-        'One transaction per order: put the order if it does not exist, subtract each line from available and add it to held only if available covers it, and take one of the store’s open slots only if the store is open and below maxOpen. Conditions in DynamoDB compare values and cannot subtract one attribute from another, which is why available is stored on its own rather than computed from a shelf count minus held. A conflict cancel, usually on a busy store row, is retried up to 3 times with jitter and then answered 503 with Retry-After. Load per row is a normal shopping rate, a few writes a second for the busiest item of a busy store, far under a partition’s 1,000.',
+        'One transaction per order: put the order if it does not exist, subtract each line from available and add it to held only if available covers it, and take one of the store’s open slots only if the store is open and below maxOpen. Conditions in DynamoDB compare values and cannot subtract one attribute from another, which is why available is stored on its own rather than computed from a shelf count minus held. A conflict cancel, usually on a busy store row, is retried up to 3 times with jitter and then answered 503 with Retry-After. All of a store’s rows share its partition key, and the load there is a normal shopping rate: a store taking an order a second writes about 32 units a second at placing and packing, far under a partition’s 1,000.',
     },
     {
       question: 'How do we keep availability fast at high read volume?',
@@ -1292,7 +1311,7 @@ export const localDelivery: Design = {
         },
       ],
       choice:
-        'One courier at a time with the message as the timer. An offer is a transaction on both rows: the order only if it is preparing or ready, has no courier and offerSeq is what was read, the courier only if available with no open offer. An accept also requires preparing or ready, and every cancel removes offerTo, adds 1 to offerSeq and clears the courier’s offer in the same transaction, so a cancelled order can neither be offered nor accepted. The dispatcher hides the job 5 seconds at a time while the offer is open, so a decline is seen within 5 seconds with no second message; past offerExpiresAt plus 2 seconds it ends the offer with a transaction conditional on offerSeq, adds the courier to tried, and offers the next. The radius is 3 km, 6 km after 5 minutes. A search that finds nobody hides the job 15 seconds. At 15 minutes the deadline cancels the order, unless an accept lands first.',
+        'One courier at a time with the message as the timer. An offer is a transaction on both rows: the order only if it is preparing or ready, has no courier and offerSeq is what was read, the courier only if available with no open offer. A paired offer replaces available with one order, not yet picked up, from this store, and its accept repeats that condition. An accept also requires preparing or ready, and every cancel removes offerTo, adds 1 to offerSeq and clears the courier’s offer in the same transaction, so a cancelled order can neither be offered nor accepted. The dispatcher hides the job 5 seconds at a time while the offer is open, so a decline is seen within 5 seconds with no second message; past offerExpiresAt plus 2 seconds it ends the offer with a transaction conditional on offerSeq, adds the courier to tried, and offers the next. The radius is 3 km, 6 km after 5 minutes. A search that finds nobody hides the job 15 seconds. At 15 minutes the deadline cancels the order, unless an accept lands first.',
     },
     {
       question: 'How is the delivery time estimated?',
@@ -1380,7 +1399,7 @@ export const localDelivery: Design = {
         },
       ],
       choice:
-        'Receipts add to available. A shelf count N is written as available = N − held, only if the row’s ver is still the one read, plus 1, and every order and packing write bumps ver too, so a count retries rather than overwriting a sale. Packing subtracts each line from held; a line found short sets the item’s available to 0. The store’s open count, checked in the order’s transaction against maxOpen, is the other half: a store that is full refuses at the door. Lines filled is an objective of 98% over 28 days, and a store above 5% short in a day is a conversation with that store.',
+        'Receipts add to available, and a write-off subtracts from it only if available covers it. A shelf count N is written as available = N − held, only if the row’s ver is still the one read, plus 1, and every order and packing write bumps ver too, so a count retries rather than overwriting a sale. Packing subtracts each line from held; a line found short sets the item’s available to 0. The store’s open count, checked in the order’s transaction against maxOpen, is the other half: a store that is full refuses at the door. Lines filled is an objective of 98% over 28 days, and a store above 5% short in a day is a conversation with that store.',
     },
     {
       question: 'How does the design survive a dinner surge?',
@@ -1491,7 +1510,7 @@ export const localDelivery: Design = {
       'Live positions during a live store failover. Positions written in those seconds are lost, and searches miss those couriers until their next position after writes resume, about 5 seconds.',
       'Accurate estimates. Prep minutes are the store’s word and the courier allowance is flat.',
       'Zone pressure. It is best effort and approximate; if it cannot be read, zones are treated as not busy, and only the 15-minute cancel bounds a wait.',
-      'An order whose hold or dispatch job is lost by a sweeper crash between its claim and its send. A lost hold job ends in a cancel at the 10-minute hold deadline with the stock returned and counts as a late hold; a lost dispatch job gets no offers, counts late at 10 minutes and is cancelled at 15 with its hold released.',
+      'An order whose hold or dispatch job is lost by a sweeper crash between its claim and its send. A lost hold job ends in a cancel at the 10-minute hold deadline with the stock returned and counts as a late hold; a lost dispatch job gets no offers, counts late at 10 minutes and is cancelled at 15 with its hold released. Neither is sent again, unlike a capture: the claim moves the order’s one due time to the deadline that bounds it, a replay would be a second timer on every order for a crash in the milliseconds between two calls, and the result is a clean cancel, while a lost capture would be money never collected.',
       'That a customer who cancels while a hold is unanswered sees no hold. The void may first create the hold under the same key and then release it.',
       'Delivery after a courier fails with the goods. The order goes to exception and an agent decides; up to 15 minutes pass before the check sees the silence.',
       'A capture or void within its retry span when the provider is down longer than 23 hours. The order is parked for finance, and the hold expires on its own.',
@@ -1587,7 +1606,7 @@ export const localDelivery: Design = {
     {
       scenario: 'An Availability Zone is lost.',
       impact:
-        'A third of the API, location, route and payment tasks go; the rest carry the peak at 45%, 40%, 83%, 34% and 12%. Connections through that zone’s load balancer nodes break and the apps retry. Live store primaries there fail over in seconds. One sweeper remains.',
+        'A third of the API, location, route and payment tasks go; the rest carry the peak with the Order API at 45%, the catalog at 40%, location at 83%, route at 34% and payment calls at 12% of their slots. Connections through that zone’s load balancer nodes break and the apps retry. Live store primaries there fail over in seconds. At least one sweeper remains.',
       detection:
         'HealthyHostCount per target group, ECS RunningTaskCount, ElastiCache failover events.',
       recovery: 'ECS starts replacements in the other zones. DynamoDB and SQS are regional.',
@@ -1622,7 +1641,7 @@ export const localDelivery: Design = {
       {
         label: 'Order API',
         value: '7,250 requests a second at peak, 12,500 in a surge; 24 tasks',
-        math: 'Tracking 4,800 + store polls 20,000 ÷ 10 s = 2,000 + writes and status reads about 450. Surge: 9,600 + 2,000 + 900. 24 tasks: 30% at peak, 52% in a surge; after a zone, 16 tasks: 45% at peak, 78% in a surge.',
+        math: 'Tracking 4,800 + store polls 20,000 ÷ 10 s = 2,000 + writes, stock batches and status reads about 450. Surge: 9,600 + 2,000 + 900. 24 tasks: 30% at peak, 52% in a surge; after a zone, 16 tasks: 45% at peak, 78% in a surge.',
       },
       {
         label: 'Catalog API',
@@ -1662,7 +1681,7 @@ export const localDelivery: Design = {
       {
         label: 'Order table reads',
         value: 'about 2,800 read units a second at peak, under 13,000 at the surge bound',
-        math: 'Tracking 4,800 × 0.5 = 2,400, dispatch reads 250 × 1, payment reads 80 × 1 and store reads of new orders 40 × 0.5 plus status reads about 50, about 150. At the bound: tracking 4,800 + dispatch 7,800 ≈ 12,600. Warmed to 20,000 reads a second.',
+        math: 'Tracking 4,800 × 0.5 = 2,400, dispatch reads 250 × 1, payment reads 80 × 1 and store reads of new orders 40 × 0.5 plus status reads about 50, about 150. At the bound: tracking 4,800 + dispatch 7,800 ≈ 12,600. Warmed to 20,000 reads a second. Store polls read the byStore index, not the table: 2,000 × 0.5 = 1,000 read units a second, each a page of a few small projected rows.',
       },
       {
         label: 'Dispatch receives',
