@@ -6,7 +6,7 @@ export const onlineAuction: Design = {
   summary:
     'Run 20 million timed auctions where the highest valid maximum wins: every bid is one conditional transaction on the auction row and its bid record, the row keeps the proxy ladder that sets the price, the bid itself enforces the end time and the soft close, a closer settles each auction through conditional writes, the winner’s card is held under a numbered attempt key, and watchers see each new price live over server-sent events.',
   difficulty: 'Hard',
-  minutes: 16,
+  minutes: 18,
   requirements: {
     functional: [
       'Sellers list an item with a starting price, an optional hidden reserve, a start time and an end time 1 to 10 days later.',
@@ -39,12 +39,12 @@ export const onlineAuction: Design = {
     {
       name: 'Auction',
       description:
-        'auctionId (a hash of seller and the listing’s clientRequestId), sellerId, itemId, startPrice, reserve (hidden), startsAt, endsAt, originalEndsAt, maxEndsAt (originalEndsAt plus 60 minutes), state (open, settling, offered, sold or unsold), version (plus 1 on every write), price, bidCount, the ladder (the five highest maximums by distinct bidder, each with bidder, maximum, clientBidId and acceptedAt, hidden), blocked (bidders who retracted or were banned), dueShard and dueAt (the next time the closer must look, present only while something is due), and the settlement fields: closedAt, winnerId, finalPrice, offerNo, attemptNo, attemptStartedAt, attemptToken (the payment token the attempt uses), attemptAnswer and holdId.',
+        'auctionId (a hash of seller and the listing’s clientRequestId), sellerId, itemId, startPrice, reserve (hidden), startsAt, endsAt, originalEndsAt, maxEndsAt (originalEndsAt plus 60 minutes), state (open, settling, offered, sold or unsold), version (plus 1 on every write), price, bidCount, reserveMet (stored with each price, so a read of the public attributes alone can show it), the ladder (the five highest maximums by distinct bidder, each with bidder, maximum, clientBidId and acceptedAt, hidden), ladderDropped (set once a sixth bidder has pushed an entry off the ladder), blocked (bidders who retracted or were banned, a handful per auction at most), dueShard and dueAt (the next time the closer must look, present only while something is due), and the settlement fields: closedAt, winnerId, finalPrice, offerNo, offerTo and offerPrice (the bidder the current offer is open to, and its price), attemptNo, attemptStartedAt, attemptToken (the payment token the attempt uses), attemptAnswer and holdId.',
     },
     {
       name: 'Bid record',
       description:
-        'One per attempt that got an answer, keyed by auctionId and bidderId#clientBidId: maximum, receivedAt, outcome (leading, outbid, too low, ended or not started), the version and price after it, and the API task that decided it. Accepted ones are written in the same transaction as the auction; nobody may update or delete them. Kept 2 years.',
+        'One per answered attempt, meaning one that got a 201 or a 409, keyed by auctionId and bidderId#clientBidId: maximum, receivedAt, outcome (leading, outbid, too low, ended or not started), the version and price after it, and the API task that decided it. Accepted ones are written in the same transaction as the auction; nobody may update or delete them. Kept 2 years.',
     },
     {
       name: 'Retraction record',
@@ -79,13 +79,19 @@ export const onlineAuction: Design = {
       method: 'POST',
       path: '/auctions/{id}/bids',
       description:
-        'Body: maxAmount, clientBidId. 201 {outcome: leading or outbid, price, endsAt, version} once the bid and its record are committed; 409 {reason: too low, ended or not started, price, minimum next bid} once the refusal is recorded. A retry with the same clientBidId returns the stored answer. 503 with Retry-After 1 after 6 rounds lost to concurrent bids, with nothing stored, so the app resends the same clientBidId.',
+        'Body: maxAmount, clientBidId. 201 {outcome: leading or outbid, price, endsAt, version} once the bid and its record are committed; 409 {reason: too low, ended or not started, price, minimum next bid} once the refusal is recorded. A retry with the same clientBidId returns the stored answer. 503 with Retry-After 1 after 6 rounds lost to concurrent bids, with nothing stored, so the app resends the same clientBidId. Also with nothing stored: 403 for the seller’s own auction, an account that may not bid or a blocked bidder; 429 above the account’s 5 bids a second on a task; 503 from a task whose clock check failed.',
     },
     {
-      method: 'DELETE',
-      path: '/auctions/{id}/bids/mine',
+      method: 'POST',
+      path: '/auctions/{id}/bids/mine/retract',
       description:
         'Body: reason. Retracts all of the caller’s bids on an auction more than 12 hours before its end, and blocks further bids from them there. Repeating it answers 204 again.',
+    },
+    {
+      method: 'GET',
+      path: '/me/bids',
+      description:
+        'The caller’s own bids, newest first and paged, from the bid log’s byBidder index: auction, maximum, outcome and receivedAt. The index is eventually consistent, so a bid can take a moment to appear.',
     },
     {
       method: 'GET',
@@ -241,14 +247,14 @@ export const onlineAuction: Design = {
             { label: 'New a day', value: '3M' },
           ],
         },
-        load: { api: 52, auction: 33 },
+        load: { api: 52, auction: 30 },
       },
       {
         title: 'Bid a maximum, pay the second price',
         narration:
           'The camera is at 180.00: Ben leads with a hidden maximum of 240.00 and Eve’s 175.00 is second. Ana bids a maximum of 300.00 with clientBidId c-7f3. The API reads the row with a strongly consistent read, checks that 300.00 is at least the minimum next bid, 180.00 plus the 5.00 increment, and computes the new ladder: Ana 300.00, Ben 240.00, Eve 175.00. The price is the second maximum plus one increment, capped at the first: min(300.00, 245.00) = 245.00. It writes the row only if the version is still the one read, the auction is open and its end time is after the task’s clock. A maximum equal to the leader’s would not take the lead: the earlier bid wins the tie, and the price rises to that maximum.',
         tradeoff:
-          'Making each bidder press again for every step would turn the last minutes into a race of reflexes and multiply the writes. A maximum lets the system bid for them, and the winner pays one increment above the runner-up’s maximum rather than their own; the cost is a hidden value per bidder to keep secret, which never leaves the row and the bidder’s own answer.',
+          'Making each bidder press again for every step would turn the last minutes into a race of reflexes and multiply the writes. A maximum lets the system bid for them, and the winner pays one increment above the runner-up’s maximum rather than their own; the cost is a hidden value per bidder to keep secret, which no client sees except the bidder, in their own answer.',
         nodes: ['bidder', 'api', 'auction'],
         travel: [
           ['bidder', 'api', 'bid'],
@@ -265,7 +271,7 @@ export const onlineAuction: Design = {
             { label: 'Accepted', value: '840/s' },
           ],
         },
-        load: { api: 52, auction: 33 },
+        load: { api: 52, auction: 30 },
       },
       {
         title: 'Two bids race for one row',
@@ -286,7 +292,7 @@ export const onlineAuction: Design = {
           errorRate: '0.01%',
           custom: [{ label: 'Rounds at most', value: '6' }],
         },
-        load: { api: 52, auction: 33 },
+        load: { api: 52, auction: 30 },
         traffic: [{ edge: ['bidder', 'api'], kind: 'heavy' }],
       },
       {
@@ -308,7 +314,7 @@ export const onlineAuction: Design = {
           errorRate: '0.01%',
           custom: [{ label: 'Bid log writes', value: '2,240 WCU/s' }],
         },
-        load: { api: 52, auction: 33, bids: 22 },
+        load: { api: 52, auction: 30, bids: 22 },
       },
       {
         title: 'Viewers poll a hot auction',
@@ -341,7 +347,7 @@ export const onlineAuction: Design = {
         narration:
           'The auctions table’s stream carries every committed change to two consumers. The publisher sends the public fields (price, bid count, reserve met, endsAt, state, version, acceptedAt) to the auction’s channel on a sharded pub/sub cluster, never a maximum. Live servers subscribe to the channels their viewers watch and push over server-sent events, conflated to the newest price at most every 500 ms per connection, with a heartbeat carrying serverTime every 15 seconds. The notifier hands an outbid notice to the notification service when the leader changes. A page load reads the auction once from the API’s 1-second cache, and the stream corrects it.',
         tradeoff:
-          'Pushing over long-lived connections costs a fleet of 210 tasks holding them, and makes a missed push possible; versions make it harmless, because a server or a browser that sees a gap or reconnects starts again from the current row, and a server rereads each watched auction when its end passes. The publisher skips a publish the pub/sub refuses instead of retrying it, so a pub/sub outage cannot hold back notifications, which have their own consumer of the stream.',
+          'Pushing over long-lived connections costs a fleet of 210 tasks holding them, and makes a missed push possible; versions make it harmless, because every message carries the whole public state: a server that sees a gap applies the newer version, a server that resubscribes or a browser that reconnects starts again from the current row, and a server rereads a watched auction whose result has not reached it, at a random moment 5 to 15 seconds after its end passes. The publisher skips a publish the pub/sub refuses instead of retrying it, so a pub/sub outage cannot hold back notifications, which have their own consumer of the stream.',
         nodes: ['auction', 'stream', 'pubsub', 'live', 'watchers', 'notify'],
         travel: [
           ['auction', 'stream'],
@@ -361,7 +367,7 @@ export const onlineAuction: Design = {
             { label: 'Commit to publish', value: '<1 s' },
           ],
         },
-        load: { api: 52, auction: 33, bids: 22, live: 57 },
+        load: { api: 52, auction: 30, bids: 22, live: 57 },
       },
       {
         title: 'A bid in the last seconds',
@@ -389,14 +395,14 @@ export const onlineAuction: Design = {
             { label: 'Hard stop', value: 'end + 60 min' },
           ],
         },
-        load: { api: 52, auction: 33, bids: 22, live: 57 },
+        load: { api: 52, auction: 30, bids: 22, live: 57 },
       },
       {
         title: 'Close at the end, once',
         narration:
-          'Two closer tasks sweep the due index every 2 seconds, each through the 16 shards in a different order, for entries due at least 1 second ago. At 20:01:12 one finds the camera, reads the row, and closes it with one write conditional on the version read and on state open: settling, winner Ben at 325.00, offer 1, attempt 1, dueAt in 2 minutes. If both tasks try, one write wins and the other finds the state moved. The closer then queues a settle job (next stage); if it dies first, dueAt brings the auction back to it in 2 minutes.',
+          'Two closer tasks sweep the due index every 2 seconds, each across all 16 shards at once, one from the oldest entry of each shard and one from the newest, for entries due at least 1 second ago. At 20:01:12 one finds the camera, reads the row, and closes it with one write conditional on the version read and on state open: settling, winner Ben at 325.00, offer 1, attempt 1, dueAt in 2 minutes. If both tasks try, one write wins and the other finds the state moved. The closer then queues a settle job (next stage); if it dies first, dueAt brings the auction back to it in 2 minutes.',
         tradeoff:
-          'A timer per auction would need moving on every extension, a second write to keep in step with the row. Letting the bid enforce the end means a late closer cannot let a late bid in; it only delays the result. Sweeping a sparse index costs a few queries a second and a close about 1 to 3 seconds after the end, in exchange for one mechanism that also drives every later deadline.',
+          'A timer per auction would need moving on every extension, a second write to keep in step with the row. Letting the bid enforce the end means a late closer cannot let in a bid decided after the end; it only delays the result. Sweeping a sparse index costs about 16 queries a second and a close about 1 to 3 seconds after the end, in exchange for one mechanism that also drives every later deadline.',
         nodes: ['closer', 'auction', 'stream', 'notify'],
         travel: [
           ['closer', 'auction', 'close'],
@@ -414,7 +420,7 @@ export const onlineAuction: Design = {
             { label: 'End to close', value: '1-3 s' },
           ],
         },
-        load: { api: 52, auction: 33, live: 57 },
+        load: { api: 52, auction: 30, live: 57 },
       },
       {
         title: 'Hold the winner’s card once',
@@ -439,7 +445,7 @@ export const onlineAuction: Design = {
             { label: 'Close to answer', value: '~1 s' },
           ],
         },
-        load: { api: 52, auction: 33 },
+        load: { api: 52, auction: 30 },
       },
       {
         title: 'The hottest auction’s last minute',
@@ -458,14 +464,15 @@ export const onlineAuction: Design = {
         metrics: {
           users: '3M',
           requestsPerSecond: '12.5K',
-          p95Latency: '90 ms',
+          p95Latency: '60 ms',
           errorRate: '0.01%',
           custom: [
             { label: 'Hot bids', value: '50/s' },
             { label: 'Lost rounds', value: '~33%' },
+            { label: 'Hot bid p95', value: '90 ms' },
           ],
         },
-        load: { api: 52, auction: 33, bids: 22, live: 57 },
+        load: { api: 52, auction: 30, bids: 22, live: 57 },
         traffic: [
           { edge: ['bidder', 'api'], kind: 'heavy' },
           { edge: ['live', 'watchers'], kind: 'heavy' },
@@ -474,7 +481,7 @@ export const onlineAuction: Design = {
       {
         title: 'A zone goes down',
         narration:
-          'An Availability Zone is lost at the evening peak. 8 of 24 API tasks go, and 16 carry the 12,500 requests a second at 78%. 70 of 210 live servers go; their million viewers reconnect over a minute with random delays to the 140 left, which run at 86%, and the new subscriptions, with the rereads for the pub/sub shard that fails over, lift the auctions table’s reads to about 35,500 units a second, 89% of its warmed 40,000. If a closer task was in the zone, the other still closes the worst burst inside 30 seconds. Pub/sub shards whose primary was in the zone fail over to their replica. DynamoDB, the stream consumers and the queues are regional and go on.',
+          'An Availability Zone is lost at the evening peak. 8 of 24 API tasks go, and 16 carry the 12,500 requests a second at 78%. 70 of 210 live servers go; their million viewers reconnect over a minute with random delays to the 140 left, which run at 86%, and the new subscriptions, with the rereads for the pub/sub shard that fails over, lift the auctions table’s reads to about 34,500 units a second, 86% of its warmed 40,000. If a closer task was in the zone, the other still closes the worst burst inside 30 seconds. Pub/sub shards whose primary was in the zone fail over to their replica. DynamoDB, the stream consumers and the queues are regional and go on.',
         tradeoff:
           '24 API tasks where 13 would do and 210 live servers where 120 would do are the price of losing a zone at peak without missing an objective, and the same margin covers deploys. The cost of a zone is a million reconnects, which is why reconnects are spread over a minute and the table is warmed for them.',
         nodes: ['bidder', 'api', 'auction', 'closer', 'pubsub', 'live', 'watchers'],
@@ -494,7 +501,7 @@ export const onlineAuction: Design = {
           alerts: ['healthy'],
           custom: [{ label: 'Live servers', value: '140 / 210', alert: true }],
         },
-        load: { api: 78, auction: 89, live: 86, closer: 10 },
+        load: { api: 78, auction: 86, live: 86, closer: 10 },
       },
     ],
   },
@@ -581,7 +588,7 @@ export const onlineAuction: Design = {
           to: 'auctions',
           label:
             'TransactWriteItems: Put bid (a42, Ana#c-7f3) leading, v18 IF not exists; Update a42 price 245.00, ladder, bidCount + 1, version 18 IF version = 17 AND state = open AND endsAt > 19:41:05.120',
-          note: 'Both items or neither, at twice the write cost. More than 2 minutes remain, so endsAt does not move. The transaction is durable across zones before DynamoDB answers.',
+          note: 'Both items or neither, at twice the write cost. More than 2 minutes remain, so endsAt does not move. The time in the condition is read just before this attempt is sent, and the SDK’s own retries are off for this call, so a resend is a new round with a new time. The transaction is durable across zones before DynamoDB answers.',
         },
         {
           from: 'api',
@@ -701,20 +708,21 @@ export const onlineAuction: Design = {
           to: 'cache',
           label:
             'SPUBLISH a:{a42} {v19, price 305.00, bids 9, reserve met, endsAt 20:00:00, acceptedAt}',
-          note: 'Only public fields: the ladder never leaves the table. If the pub/sub refuses or times out, the publisher counts PublishSkipped and moves on; the live servers recover at the next version, a resubscribe or when the auction’s end passes, when they reread every watched auction.',
+          note: 'Only public fields: the ladder never leaves the backend. If the pub/sub refuses or times out, the publisher counts PublishSkipped and moves on; the live servers recover at the next version, at a resubscribe, or after the auction’s end passes, when they reread a watched auction whose result has not arrived.',
         },
         {
           from: 'cache',
           to: 'live',
           label: 'message on a:{a42}',
-          note: 'Each live server subscribed with SSUBSCRIBE when its first viewer of a42 arrived, then read the row once, so it holds the newest state in memory. It keeps only versions above the one it holds.',
+          note: 'Each live server subscribed with SSUBSCRIBE when its first viewer of a42 arrived, then read the row once, so it holds the newest state in memory. It keeps only versions above the one it holds, and a gap (held 17, got 19) needs no read: every message is the whole public state, so the newest one is enough.',
           style: 'async',
         },
         {
           from: 'live',
           to: 'auctions',
-          label: 'version gap (held 17, got 19): GetItem a42 ConsistentRead',
-          note: 'Only on a gap, a resubscribe, a new auction on this server, or when a watched auction’s endsAt passes, so a skipped last publish is repaired at the end. A message lost to a pub/sub failover is repaired here or by the next version.',
+          label:
+            'after a resubscribe, or 5 to 15 s after endsAt with no result yet: GetItem a42 ConsistentRead, public attributes only',
+          note: 'Only on a resubscribe, a new auction on this server, or when a watched auction’s endsAt has passed and no version that closes it has arrived. The server then reads at a random moment 5 to 15 seconds after the end, by when the closer has normally written the result, so a skipped last publish, an unsold close included, is repaired then. If the row still says open and nothing has arrived since, it reads once more 30 to 40 seconds after the end; a read that finds a later endsAt adopts it and waits for that end instead. Normally the result arrives first and nothing is read, and the random moment spreads the reads of auctions that end together. A gap alone reads nothing, so a refused publish on the hottest auction cannot turn into 210 servers rereading one row. A message lost to a pub/sub failover is repaired by the resubscribe or by the next version.',
         },
         {
           from: 'live',
@@ -810,7 +818,7 @@ export const onlineAuction: Design = {
           from: 'closer',
           to: 'auctions',
           label: 'Query due index shard 7: dueAt ≤ 20:01:11, Limit 500',
-          note: 'Every 2 seconds, all 16 shards; task A goes from shard 0 up and task B from 15 down, so in a burst they mostly work on different shards. The index is eventually consistent, so the closer always rereads the row.',
+          note: 'Every 2 seconds each task queries all 16 shards at once and closes from all of them in parallel, so each index key takes a sixteenth of a task’s writes; a task that gets a full page queries that shard again as soon as the page is done. Task A reads each shard oldest first and task B newest first, so in a burst they mostly pick different entries. The index is eventually consistent, so the closer always rereads the row.',
         },
         {
           from: 'closer',
@@ -823,7 +831,7 @@ export const onlineAuction: Design = {
           from: 'closer',
           to: 'queue',
           label: 'SendMessage {a42, offer 1, attempt 1}',
-          note: 'If the closer dies before this, dueAt brings a42 back in 2 minutes and the job is sent then.',
+          note: 'If the closer dies before this, dueAt brings a42 back in 2 minutes and the job is sent then. In a burst the jobs go 10 to a call with SendMessageBatch.',
         },
         {
           from: 'queue',
@@ -950,13 +958,13 @@ export const onlineAuction: Design = {
           from: 'api',
           to: 'index',
           label: 'Query byBidder ben, receivedAt in the last 10 days and 60 minutes',
-          note: 'An auction runs at most 10 days plus its extension, so this finds every open auction he bid on. Here: a77 and two others.',
+          note: 'An auction runs at most 10 days plus its extension, so this finds every open auction he bid on. Here: a77 and two others. An auction already closed is left alone: a win being settled or an offer open to him stays for the trust team to handle.',
         },
         {
           from: 'api',
           to: 'auctions',
           label: 'GetItem a77 ConsistentRead: v18, ladder Ana 300, Ben 240, Eve 175',
-          note: 'The ladder holds the five highest maximums by distinct bidder, so removing a bidder needs no read of the bid log. Only if fewer than two entries remained while the log had more bidders would the API rebuild it from the log.',
+          note: 'The ladder holds the five highest maximums by distinct bidder, so removing a bidder needs no read of the bid log. Only if fewer than two entries remained and the row’s ladderDropped flag said an entry had once been pushed off would the API rebuild the ladder from the log.',
         },
         {
           from: 'api',
@@ -1014,7 +1022,7 @@ export const onlineAuction: Design = {
           from: 'notifier',
           to: 'parked',
           label: 'a record that throws twice: park and go on',
-          note: 'Only when it is the only failing record of its batch; two or more failures fail the batch, so a bad deploy shows up as iterator age rather than quiet skips.',
+          note: 'Only for an error in handling the record itself, never for a refused or timed-out send, which is retried until it succeeds; and only when it is the only failing record of its batch: two or more failures fail the batch, so a bad deploy shows up as iterator age rather than quiet skips. A parked notice is handed over when the record is replayed.',
         },
         {
           from: 'intake',
@@ -1096,7 +1104,7 @@ export const onlineAuction: Design = {
         },
       ],
       choice:
-        'Bands: 1.00 below 100.00, 5.00 from 100.00 to 999.99, 25.00 from 1,000.00 up, applied to the price the step starts from. A maximum equal to the leader’s does not take the lead: the earlier maximum keeps it, and the price rises to that shared maximum. Earlier means earlier in the row’s version order, the order DynamoDB committed them in, not the time each client pressed; two bids decided in the same millisecond are ordered by which write commits first.',
+        'Bands: 1.00 below 100.00, 5.00 from 100.00 to 999.99, 25.00 from 1,000.00 up, chosen by the amount the step starts from: the second maximum when setting the price, the current price when setting the minimum next bid. A maximum equal to the leader’s does not take the lead: the earlier maximum keeps it, and the price rises to that shared maximum. Earlier means earlier in the row’s version order, the order DynamoDB committed them in, not the time each client pressed; two bids decided in the same millisecond are ordered by which write commits first.',
     },
     {
       question: 'How do we end an auction fairly, and settle it once?',
@@ -1113,12 +1121,12 @@ export const onlineAuction: Design = {
         },
         {
           name: 'The end checked by every bid, plus a closer sweeping a due index',
-          pros: 'No late bid is accepted whatever the closer does, and moving the end is part of the bid’s own write.',
+          pros: 'No bid decided after the end is accepted whatever the closer does, and moving the end is part of the bid’s own write.',
           cons: 'A sparse index to keep, and closes land 1 to 3 seconds after the end.',
         },
       ],
       choice:
-        'Every bid checks the end in its own condition, and the closer only decides when the result is announced. dueAt, in a sparse index sharded 16 ways, is the next time anything must happen to the auction: its end, a 2-minute check after a close or an accept, the next payment attempt, or an offer running out. Two closer tasks sweep every shard every 2 seconds, in opposite orders, for entries due at least 1 second ago, reread each row and act with a write conditional on the version and the state read, so of two tasks only one acts; one task closes the worst burst of 20,000 auctions in about 20 seconds. The close also counts Closes and ClosesLate, once, in the task whose write succeeded.',
+        'Every bid checks the end in its own condition, and the closer only decides when the result is announced. dueAt, in a sparse index sharded 16 ways, is the next time anything must happen to the auction: its end, a 2-minute check after a close or an accept, the next payment attempt, or an offer running out. Two closer tasks query all 16 shards every 2 seconds and close across them in parallel, one reading each shard oldest first and the other newest first, for entries due at least 1 second ago, reread each row and act with a write conditional on the version and the state read, so of two tasks only one acts; one task closes the worst burst of 20,000 auctions in about 20 seconds. The close also counts Closes and ClosesLate, once, in the task whose write succeeded.',
     },
     {
       question: 'What are the anti-sniping rules?',
@@ -1250,7 +1258,7 @@ export const onlineAuction: Design = {
         },
       ],
       choice:
-        'Server-sent events: bids go up as normal requests with a direct answer, and prices come down a one-way stream. Each live server subscribes with SSUBSCRIBE to a:{auctionId} for the auctions its viewers watch, reads the row once after subscribing, keeps the newest version, rereads on a gap, and flushes each connection at most every 500 ms with the newest state only. A connection that cannot drain is closed and reconnects; nothing is replayed, because only the newest price matters.',
+        'Server-sent events: bids go up as normal requests with a direct answer, and prices come down a one-way stream. Each live server subscribes with SSUBSCRIBE to a:{auctionId} for the auctions its viewers watch, reads the row once after subscribing, keeps the newest version, applies a newer one across a gap without a read, because each message is the whole public state, rereads a watched auction whose result has not arrived at a random moment 5 to 15 seconds after its end, and flushes each connection at most every 500 ms with the newest state only. A connection that cannot drain is closed and reconnects; nothing is replayed, because only the newest price matters.',
     },
     {
       question: 'How far does the design go against shill bidding and abuse?',
@@ -1267,12 +1275,12 @@ export const onlineAuction: Design = {
         },
         {
           name: 'Hard rules on the bid path, bans and retractions as recorded writes',
-          pros: 'Cheap checks in the bid’s own condition, and every removal is in the log with its reason.',
+          pros: 'Cheap checks on the bid path, and every removal is in the log with its reason.',
           cons: 'Detection is the trust team’s work, on the bid log, after the fact.',
         },
       ],
       choice:
-        'Rules: a seller cannot bid on their own auction, an account must be allowed to bid by the users service, and a bidder in the auction’s blocked set is refused, all checked by the API and in the write’s condition. A bidder may retract until 12 hours before the end; a ban retracts on every open auction through the byBidder index. A retraction is one write conditional on the version read: the bidder leaves the ladder and joins the blocked set, the price is recomputed and may fall, and a retraction record holds the price before and after. WAF limits each account’s bids a second.',
+        'Rules: a seller cannot bid on their own auction, an account must be allowed to bid by the users service, and a bidder in the auction’s blocked set is refused, all checked by the API; the seller and the blocked set are also covered by the version the write is conditional on. A bidder may retract until 12 hours before the end; a ban retracts on every open auction through the byBidder index. A retraction is one write conditional on the version read: the bidder leaves the ladder and joins the blocked set, the price is recomputed and may fall, and a retraction record holds the price before and after. AWS WAF rate-based rules cap requests per address and per value of the Authorization header over a 1-minute window, the shortest it has, before the account is known; after authentication each API task keeps a token bucket per account, 5 bids a second, and answers 429 above it. The buckets are per task, so the cap is approximate: it stops a runaway client, and a ban deals with a determined one.',
     },
   ],
   wrapUp:
@@ -1297,7 +1305,7 @@ export const onlineAuction: Design = {
       {
         property: 'End time',
         promise:
-          'No bid is accepted when the clock of the task deciding it is at or past the end, judged against the row as read; a bid that moves the price or the lead in the last 2 minutes moves the end to 2 minutes after it, never past the original end plus 60 minutes. A task refuses to decide bids while its last clock check, made every 10 seconds, shows it unsynchronized or more than 50 ms off.',
+          'No bid is accepted when the clock of the task deciding it is at or past the end, judged against the row as read; a bid that moves the price or the lead in the last 2 minutes moves the end to 2 minutes after it, never past the original end plus 60 minutes. A task refuses to decide bids while its last clock check, made every 10 seconds, shows it unsynchronized or more than 50 ms off. The time in the condition is read just before each write attempt, and the SDK’s own retries are off for the bid transaction, so a throttled or timed-out attempt is a lost round like any other, decided again with a new time.',
       },
       {
         property: 'Close and settlement',
@@ -1312,35 +1320,37 @@ export const onlineAuction: Design = {
       {
         property: 'Live prices',
         promise:
-          'Every committed change reaches the publisher in order per auction, at least once; viewers see versions only moving forward, at most twice a second, and a reconnect, a gap or the end of a watched auction starts again from the current row. 99% of accepted bids are published within 2 seconds, and someone is paged before that budget is spent.',
+          'Every committed change reaches the publisher in order per auction, at least once; viewers see versions only moving forward, at most twice a second; a reconnect or a resubscribe starts again from the current row, and so does the end of a watched auction whose result has not arrived. 99% of accepted bids are published within 2 seconds, and someone is paged before that budget is spent.',
       },
       {
         property: 'Notifications',
         promise:
-          'Every committed change that calls for a notice is handed to the notification service at least once, made harmless by the key auction, version and kind, which that service keeps 30 days.',
+          'Every committed change that calls for a notice is handed to the notification service at least once, made harmless by the key auction, version and kind, which that service keeps 30 days, as long as its intake queue accepts sends again within the 24 hours the stream keeps a record. A refused or timed-out send is retried, never parked; a record parked because its own handling throws pages, and its notice is handed over when the record is replayed.',
       },
     ],
     assumes: [
       'DynamoDB applies a conditional write or a transaction atomically, and its stream holds every committed write to an item once, in order, for 24 hours.',
       'Fargate reports a truthful ClockErrorBound, and Amazon Time Sync Service keeps synchronized tasks well inside 50 ms.',
-      'The payment provider answers a repeated idempotency key with the first result, or with an in-progress error that the worker treats as no answer, for at least 30 days; an uncaptured hold lapses on its own after 7 days.',
+      'The payment provider answers a repeated idempotency key with the first result, or with an in-progress error that the worker treats as no answer, for at least 30 days; an uncaptured hold lapses on its own after 7 days. A provider that keeps keys for less needs one more step, not drawn here: before asking again, the worker looks the authorization up by the attempt key, sent as its reference.',
       'The notification service has no second effect for a repeated key within 30 days.',
       'The users service says correctly whether an account may bid or sell and holds its payment token.',
       'Closer tasks run in at least one zone; two may run at once, and the conditions make that harmless.',
     ],
     doesNotGuarantee: [
       'A too-low refusal decided in the same few milliseconds as a retraction that lowered the minimum. The refusal is recorded against the price the bidder saw, and the bidder can bid again.',
-      'Fairness finer than the clock bound: a bid decided within about 50 ms of the end may be accepted by one task and refused by another.',
+      'Fairness finer than the clock bound plus the time a write is in flight: a bid decided within about 50 ms of the true end may be accepted by one task and refused by another, and a write that stalls between the task reading its clock and DynamoDB applying it can still commit after the end while the row is open, normally 1 to 3 seconds and longer while both closers are down.',
       'A valid bid answered 503 in the last second before the end, the hard stop included: its resend can arrive after the end and is refused as ended.',
       'Click order. Two bids in the same instant are ordered by which commit lands first, not by when each bidder pressed.',
       'A direct answer for every bid on an auction above the design point. About 1 valid bid in 800 on the hottest auction loses 6 rounds and is resent; above about 50 valid bids a second on one auction, 503s grow until a sequencer is added.',
       'Delivery to each browser. The live objective is measured at the publisher; a viewer behind a slow network gets fewer, newer frames, or is closed and reconnects.',
       'A price that never falls: a retraction or a ban can lower it, and the change is recorded.',
-      'Removing a banned bidder’s bids during the API’s 60-second cache of their status from auctions they bid on in that window, until the ban call is repeated; and anything about a ban after the close, which the trust team handles outside this flow.',
+      'A ban reaching bids placed in the 60 seconds while API tasks still cache the bidder’s old status: those bids stay until the ban call is repeated. Nor anything about a ban after the close: a win being settled or an offer open to the banned bidder is left to the trust team, outside this flow.',
       'A hold within 5 minutes while the provider is down. Attempts wait under the same key, the winner keeps the item, and after 24 hours an unanswered attempt pages and is retried every 6 hours.',
       'That a hold is captured. Capture, shipping and refunds belong to the order flow.',
       'A second-chance price equal to what the next bidder would have paid without the winner: the offer is their own maximum, which they may decline.',
       'Delivery of notifications to the user. The notification service may suppress, delay or fail them after we hand them over.',
+      'A pushed result for a close that comes after the live servers’ second read, 30 to 40 seconds after the end, and whose publish is skipped: those viewers see the result when they reload or reconnect.',
+      'Reads inside the warmed level when the worst burst and a lost zone fall in the same minute: the table would throttle, bids would answer 503 after their rounds, and Auctions DB throttled would page.',
       'Pushes while a pub/sub shard fails over. Its channels deliver nothing for that time, and viewers catch up from the row or the next version.',
     ],
   },
@@ -1374,11 +1384,11 @@ export const onlineAuction: Design = {
     {
       scenario: 'Both closer tasks stop, for example after a bad deploy.',
       impact:
-        'Bids are still refused after each end, so no late bid gets in, but results, holds and offers wait. Auctions are due and not closed.',
+        'Bids decided after each end are still refused, so only a write already in flight at the end could get in, but results, holds and offers wait. Auctions are due and not closed.',
       detection:
         'Closes late, through OldestDueSeconds, which both tasks publish every sweep and whose silence counts as breaching.',
       recovery:
-        'Roll back. The first sweep closes everything due, oldest first per shard; 20,000 overdue auctions take about 10 seconds with two tasks. The late closes count against the close objective.',
+        'Roll back. The first sweeps close everything due across all 16 shards, one task from the oldest entries and the other from the newest; 20,000 overdue auctions take about 10 seconds with two tasks. The late closes count against the close objective.',
     },
     {
       scenario: 'A closer dies between the close and sending the settle job.',
@@ -1393,7 +1403,7 @@ export const onlineAuction: Design = {
         'Holds wait; auctions stay settling with their attempts unanswered and keep their winners. Bidding, live prices and closes are unaffected.',
       detection: 'Provider failing within minutes; Holds late as the 5-minute window passes.',
       recovery:
-        'Jobs return under the same keys, 30 seconds doubling to 8 minutes for about 23 minutes, then wait in the dead-letter queue while the closer resends every 15 minutes; at most 100 calls are in flight, so the backlog cannot flood the provider when it returns. Attempt times stay counted from the close, so an attempt answered more than 12 hours late is followed by the next one at once.',
+        'Jobs return under the same keys, 30 seconds doubling to 8 minutes for about 23 minutes, then wait in the dead-letter queue while the closer resends every 15 minutes; at most 100 calls are in flight, so the backlog cannot flood the provider when it returns. An hour at peak leaves about 190,000 attempts waiting (52/s × 3,600 s): the closer’s resends reach about 210 a second, a fifth of one task’s rate, a resent job that finds its attempt answered stops without calling the provider, and the backlog drains at about 200 jobs a second against 52 arriving, in about 20 minutes. Attempt times stay counted from the close, so an attempt answered more than 12 hours late is followed by the next one at once.',
     },
     {
       scenario: 'A settle worker gets an approval and dies before recording it.',
@@ -1451,7 +1461,7 @@ export const onlineAuction: Design = {
       detection:
         'ECS RunningTaskCount, HealthyHostCount on both target groups, ElastiCache failover events.',
       recovery:
-        'ECS launches replacements in the healthy zones. The reconnects add about 16,700 reads a second for a minute and the failed-over shard’s rereads about 5,800 for 2 minutes, about 35,500 in all against 40,000 warmed. DynamoDB, Lambda and SQS are regional.',
+        'ECS launches replacements in the healthy zones. The reconnects add about 16,700 reads a second for a minute and the failed-over shard’s rereads about 5,800 for 2 minutes, about 34,500 in all against 40,000 warmed. DynamoDB, Lambda and SQS are regional.',
     },
   ],
   capacity: {
@@ -1461,8 +1471,11 @@ export const onlineAuction: Design = {
       '40 million bid attempts a day, 60% valid when decided; 300 million page views a day; the peak hour carries 3 times the average.',
       'Half of auctions end with a winner at or above the reserve. The worst burst is 20,000 auctions ending in the same second, half of them with a winner.',
       'The hottest auction: 3,000 bid attempts in its last minute, 40% still valid when decided, and 100,000 watchers.',
-      'Planning figures, to confirm with a load test: an auction row up to 1 KB and a bid record about 300 bytes; 1,000 requests a second per API task of 2 vCPU; 25,000 connections and 50,000 frames a second per live server of 2 vCPU; about 20 ms from read to commit for a bid; about 1,000 closes a second per closer task; 300 ms per provider call.',
+      'Planning figures, to confirm with a load test: an auction row up to 1 KB (a row above 1 KB would double every write figure on the table) and a bid record about 300 bytes; 1,000 requests a second per API task of 2 vCPU; 25,000 connections and 50,000 frames a second per live server of 2 vCPU; about 20 ms from read to commit for a bid; about 1,000 closes a second per closer task of 2 vCPU, each a read and a write, with settle jobs sent 10 to a call; 300 ms per provider call.',
       'About 600 requests a second at peak for listings, a bidder’s own bids, offers and retractions.',
+      'About 3% of valid bids land in the last 2 minutes and move the end.',
+      'A live server watches about 10,000 distinct auctions, and a changed auction has viewers on about 10 live servers on average; the hottest is on all 210.',
+      'Auction rows are kept 2 years after they end, like bid records, and then removed by TTL.',
     ],
     estimates: [
       {
@@ -1478,22 +1491,28 @@ export const onlineAuction: Design = {
       {
         label: 'Auction API',
         value: '12,500 a second at peak; 24 tasks at 52%, 16 at 78% after a zone',
-        math: 'Page views 300M ÷ 86,400 ≈ 3,470/s × 3 ≈ 10,500/s, plus 1,400 bids and 600 others = 12,500/s. ÷ 1,000 per task = 13 tasks; 12,500 ÷ 24,000 ≈ 52%; ÷ 16,000 ≈ 78%.',
+        math: 'Page views 300M ÷ 86,400 ≈ 3,470/s × 3 ≈ 10,400/s, rounded up to 10,500, plus 1,400 bids and 600 others = 12,500/s. ÷ 1,000 per task = 13 tasks; 12,500 ÷ 24,000 ≈ 52%; ÷ 16,000 ≈ 78%.',
       },
       {
         label: 'Auctions table writes',
         value: 'about 2,000 a second, 20% of 10,000 warmed',
-        math: 'Valid bids 840 × 2 (transaction) = 1,680; listings 35/s × 3 = 105; closes 105; settlement writes about 100. The worst burst adds about 2,000 for 10 seconds.',
+        math: 'Valid bids 840 × 2 (transaction) = 1,680; listings 35/s × 3 = 105; closes 105; settlement writes about 100. The worst burst adds about 2,000 closes a second for 10 seconds and about 400 settlement writes a second (200 jobs × 2) for the minute after: about 4,400 at most, 44%.',
+      },
+      {
+        label: 'Due index writes',
+        value: 'about 400 a second at peak; about 3,600 in the worst burst, 230 per shard key',
+        math: 'Setting or removing dueAt is 1 index write, moving it 2, and a write that leaves dueAt alone costs none, because the index holds keys only. Listings 105; closes 105 × 1.5 (half move it for the settle check, half remove it) ≈ 160; settlement about 52 answers a second × 1 (the sold write removes it; the token write does not touch it), with the few declines that move it, ≈ 55; extending bids 3% of 840 ≈ 25 × 2 = 50: about 370, rounded up to 400. The worst burst adds 2,000 closes/s × 1.5 = 3,000 for 10 seconds, and the holds that follow remove dueAt about 200 times a second; the closers work all 16 keys in parallel, so the burst spreads evenly: about 3,600 ÷ 16 shard keys ≈ 230 each, under one partition’s 1,000.',
       },
       {
         label: 'Bid log writes',
         value: 'about 2,240 write units a second, plus 1,400 on the bidder index',
-        math: '840 × 2 (in the transaction) + 560 × 1 (refusals) = 2,240. One byBidder index write per new record: 1,400.',
+        math: '840 × 2 (in the transaction) + 560 × 1 (refusals, nearly all too low; the few ended or not-started ones are transactions at 2) = 2,240. One byBidder index write per new record: 1,400.',
       },
       {
         label: 'Auctions table reads',
-        value: 'about 13,000 read units a second, 33% of 40,000 warmed; about 35,500 after a zone',
-        math: 'Page views 10,500 eventually consistent × 0.5 ≈ 5,250 (the 1-second cache saves little in the long tail); bids 1,400 strongly consistent × about 1.05 rounds ≈ 1,500; live subscriptions 3M ÷ 600 s = 5,000 new connections/s, at most one read each; closer and worker about 150; live servers rereading each watched auction as its end passes, 105 closes/s × about 10 servers ≈ 1,000: about 13,000. A zone adds 1M reconnects ÷ 60 s ≈ 16,700, and the rereads of one failed-over shard by the 140 surviving servers, each now holding about 15,000 auctions (10,000 × 21,400 ÷ 14,300): 140 × 15,000 ÷ 3 ÷ 120 s ≈ 5,800. About 35,500, 89%.',
+        value:
+          'about 12,000 read units a second, 30% of 40,000 warmed; about 34,500 after a zone, 34,000 in the worst burst',
+        math: 'Page views 10,500 eventually consistent × 0.5 ≈ 5,250 (the 1-second cache saves little in the long tail); bids 1,400 strongly consistent × about 1.05 rounds ≈ 1,500; live subscriptions 3M ÷ 600 s = 5,000 new connections/s, at most one read each; closer and worker about 150; live servers rereading after an end only the auctions whose result has not arrived, normally a few: about 12,000. A zone adds 1M reconnects ÷ 60 s ≈ 16,700, and the rereads of one failed-over shard by the 140 surviving servers, each now holding about 15,000 auctions (10,000 × 21,400 ÷ 14,300): 140 × 15,000 ÷ 3 ÷ 120 s ≈ 5,800. About 34,500, 86%. The worst burst adds the closers’ 2,000 reads a second and at most 20,000 auctions × about 10 servers spread over 10 seconds = 20,000 rereads a second, for about 10 seconds: about 34,000, 85%. With both closers down every ending auction is reread twice, 105 × 10 × 2 ≈ 2,100 a second. The worst burst and a lost zone in the same minute would pass the warmed 40,000 and throttle, which Auctions DB throttled sees.',
       },
       {
         label: 'Hottest auction',
@@ -1513,7 +1532,7 @@ export const onlineAuction: Design = {
       {
         label: 'Pub/sub',
         value: 'about 16,000 deliveries a second, 2.1 million subscriptions',
-        math: 'About 1,150 changes/s (840 bids, 105 listings, 105 closes, about 100 settlement writes) × about 10 subscribed servers ≈ 11,500, plus the hottest auction 20 × 210 = 4,200, about 16,000. × 300 B ≈ 4.8 MB/s. About 10,000 auctions per live server × 210 = 2.1M channel subscriptions.',
+        math: 'About 1,150 changes/s (840 bids, 105 listings, 105 closes, about 100 settlement writes) × about 10 subscribed servers ≈ 11,500, plus the hottest auction 20 × 210 = 4,200, about 16,000. × 300 B ≈ 4.8 MB/s. About 10,000 auctions per live server × 210 = 2.1M channel subscriptions. The worst burst adds 2,000 closes/s × about 10 servers ≈ 20,000 deliveries a second for 10 seconds: about 36,000 and 11 MB/s in all.',
       },
       {
         label: 'Closes',
@@ -1522,18 +1541,18 @@ export const onlineAuction: Design = {
       },
       {
         label: 'Holds',
-        value: 'about 52 a second at peak; a burst of 10,000 in about 30 seconds',
-        math: '1.5M ÷ 86,400 ≈ 17/s × 3 ≈ 52/s. 100 in flight ÷ 0.3 s ≈ 330/s; 10,000 ÷ 330 ≈ 30 s, inside 5 minutes.',
+        value: 'about 52 a second at peak; a burst of 10,000 in about a minute',
+        math: '1.5M ÷ 86,400 ≈ 17/s × 3 ≈ 52/s. A job takes about 0.5 s of a worker: the 300 ms provider call, a read, the users service and two writes. 100 workers ÷ 0.5 s ≈ 200 jobs/s; 10,000 ÷ 200 = 50 s, about a minute with the time the event source takes to reach 100 workers. That is inside 5 minutes, and inside the 2-minute check the close sets, so the closer resends none of them.',
       },
       {
         label: 'Retry span of a settle job',
         value: 'about 23 minutes in 6 receives, then the closer every 15 minutes',
-        math: '30 + 60 + 120 + 240 + 480 + 480 = 1,410 s ≈ 23.5 min, one delay set before each of the 6 receives. The closer resends while unanswered: 4 a hour, then every 6 hours after 24 hours.',
+        math: '30 + 60 + 120 + 240 + 480 + 480 = 1,410 s ≈ 23.5 min, one delay set before each of the 6 receives. The closer resends while unanswered: 4 an hour, then every 6 hours after 24 hours.',
       },
       {
         label: 'Notifications',
         value: 'about 600 a second at peak',
-        math: 'Leader changes about half of 840 ≈ 420/s; close, sale and offer notices about 180/s. Batches of 10: about 60 sends a second.',
+        math: 'Leader changes about half of 840 ≈ 420/s; close, sale and offer notices about 180/s. Batches of 10: about 60 sends a second. The worst burst adds about 2 notices per close, 4,000/s for 10 seconds: about 400 more sends a second.',
       },
       {
         label: 'Storage',
@@ -1550,7 +1569,7 @@ export const onlineAuction: Design = {
       'The bid path is small, 1,400 a second, and the viewing path is large, 3 million connections; pushing instead of polling is what turns 3 million requests a second into 12,500.',
       'Per auction, not in total, is where the limit is: one row takes one auction’s writes, and the hottest one uses about 6% of its partition but a third of its rounds lose. The stated design point, not the table, decides when a sequencer is needed.',
       'Reads are kept off the hot row: watchers by pushes, page loads by a 1-second cache per API task, refusals by writing only the bid log.',
-      'Zone loss is sized everywhere: 24 API tasks where 13 do, 210 live servers where 120 do, two closers where one closes the worst burst in 20 seconds, and the table warmed for a million reconnects.',
+      'Zone loss is sized everywhere: 24 API tasks where 13 do, 210 live servers where 120 do, two closers where one closes the worst burst in 20 seconds, and the table warmed for a million reconnects. The worst burst of closes is sized on the same table, its rereads spread over 10 seconds, though not both in the same minute.',
       'Deploys never lower capacity: the API at minimum healthy 100% and maximum 125%, 6 new tasks at a time, ready only when its health check reaches DynamoDB with a synchronized clock; live servers at 100% and 110%, 21 new tasks at a time; ECS first deregisters an old task, the load balancer sends it no new streams and keeps its open ones for the 90-second deregistration delay, and only then does ECS send SIGTERM, so each batch’s 300,000 viewers reconnect after random delays of up to a minute, about 5,000 extra reads a second; closers at 50% and 100%, one task at a time.',
     ],
   },
@@ -1563,14 +1582,14 @@ export const onlineAuction: Design = {
         part: 'Auction API',
         service:
           'An Application Load Balancer with AWS WAF that serves only this API, in front of Amazon ECS on AWS Fargate: 24 tasks of 2 vCPU, 8 per zone, minimum healthy 100%, maximum 125%',
-        why: 'Stateless tasks that decide bids, write the transactions, run retractions and answer page reads from a 1-second cache. The health check reaches DynamoDB and fails while the task’s clock is not synchronized or its error bound is above 50 ms. WAF holds rate rules per account and address, including bids a second per account.',
+        why: 'Stateless tasks that decide bids, write the transactions, run retractions and answer page reads from a 1-second cache. The health check reaches DynamoDB and fails while the task’s clock is not synchronized or its error bound is above 50 ms. WAF holds rate-based rules per address and per value of the Authorization header, counted over 1-minute windows and applied approximately; the limit on an account’s bids a second is a token bucket in each API task, because WAF has no window under a minute and does not know the account.',
         watch:
           'ALB RequestCount, TargetResponseTime, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count and HealthyHostCount; WAF BlockedRequests; ECS CPUUtilization. Custom: BidsAccepted, LostRounds, Busy503 and MaxClockErrorBoundMs.',
       },
       {
         part: 'Auctions table',
         service:
-          'Amazon DynamoDB, on-demand, with point-in-time recovery and deletion protection: auctions keyed by auctionId, a stream with new and old images, and a sparse global secondary index due on dueShard and dueAt, keys only; warmed to 10,000 writes and 40,000 reads a second',
+          'Amazon DynamoDB, on-demand, with point-in-time recovery and deletion protection: auctions keyed by auctionId, a stream with new and old images, TTL on an attribute set at listing to 2 years after maxEndsAt, and a sparse global secondary index due on dueShard and dueAt, keys only; warmed to 10,000 writes and 40,000 reads a second',
         why: 'Conditional writes and transactions on one item per auction are the whole concurrency model; the stream carries every committed change to the publisher and the notifier, so there is no outbox to relay; the sparse index holds only auctions with something due.',
         watch:
           'ThrottledRequests by operation, WriteThrottleEvents for the due index, WriteKeyRangeThroughputThrottleEvents, ConditionalCheckFailedRequests, TransactionConflict, ConsumedReadCapacityUnits, ConsumedWriteCapacityUnits and SuccessfulRequestLatency.',
@@ -1586,8 +1605,8 @@ export const onlineAuction: Design = {
       {
         part: 'Stream consumers',
         service:
-          'Two AWS Lambda functions, each with its own DynamoDB Streams event source mapping on the auctions table: the publisher (batch size 100, no batching window) and the notifier (batch size 100, 1-second window), both reporting batch item failures, retrying until records expire, and parking a record that throws twice to an Amazon SQS parked-records queue kept 14 days',
-        why: 'Two readers per shard, the most the stream should have, each with its own position, so neither can hold the other back. The publisher skips a publish the pub/sub refuses and counts it; the notifier must succeed and retries.',
+          'Two AWS Lambda functions, each with its own DynamoDB Streams event source mapping on the auctions table: the publisher (batch size 100, no batching window) and the notifier (batch size 100, 1-second window), both reporting batch item failures, retrying until records expire, and parking a record whose own handling throws twice, never one whose publish or send was refused, to an Amazon SQS parked-records queue kept 14 days',
+        why: 'Two readers per shard, the most the stream should have, each with its own position, so neither can hold the other back. The publisher skips a publish the pub/sub refuses and counts it; the notifier retries a refused or timed-out send until it succeeds and never parks a record for it. Both ignore REMOVE records, which only the TTL on rows 2 years old produces.',
         watch:
           'IteratorAge, Errors, Throttles, Duration and ConcurrentExecutions for each. Custom: PublishedLate, PublishSkipped and RecordsParked.',
       },
@@ -1603,14 +1622,14 @@ export const onlineAuction: Design = {
         part: 'Live servers',
         service:
           'A second Application Load Balancer for the streams only (idle timeout 60 seconds, deregistration delay 90 seconds, LCU reservation ahead of the evening peak), in front of Amazon ECS on AWS Fargate: 210 tasks of 2 vCPU, 70 per zone, minimum healthy 100%, maximum 110%',
-        why: 'Each holds up to 25,000 server-sent-event connections and fans out in memory; the 15-second heartbeat keeps connections inside the idle timeout. When ECS stops a task it is first deregistered: no new streams reach it, its open ones stay for the 90-second deregistration delay, then ECS sends SIGTERM and the task ends what remains within its stop timeout. Viewers whose stream ends reconnect after a random delay of up to a minute. Their role may read the auctions table and no other table.',
+        why: 'Each holds up to 25,000 server-sent-event connections and fans out in memory; the 15-second heartbeat keeps connections inside the idle timeout. When ECS stops a task it is first deregistered: no new streams reach it, its open ones stay for the 90-second deregistration delay, then ECS sends SIGTERM and the task ends what remains within its stop timeout. Viewers whose stream ends reconnect after a random delay of up to a minute. Their role may read only the public attributes of the auctions table, never the ladder or the reserve: every read names them in a ProjectionExpression, and an IAM condition on dynamodb:Attributes and dynamodb:Select refuses any other read. It may read no other table.',
         watch:
           'ALB ActiveConnectionCount, NewConnectionCount, HTTPCode_ELB_5XX_Count and HealthyHostCount; ECS CPUUtilization. Custom: MaxConnectionsPerTask, Resubscribes, SlowClosed.',
       },
       {
         part: 'Closer',
         service:
-          'Amazon ECS on AWS Fargate, 2 tasks of 1 vCPU in different zones, minimum healthy 50%, maximum 100%',
+          'Amazon ECS on AWS Fargate, 2 tasks of 2 vCPU in different zones, minimum healthy 50%, maximum 100%',
         why: 'Sweeps the due index every 2 seconds and makes every close, resend and deadline transition as a conditional write, so two tasks, or an overlap during a deploy, are harmless. It never calls the payment provider, so a slow provider cannot delay a close.',
         watch:
           'ECS RunningTaskCount and CPUUtilization. Custom: Closes, ClosesLate, ClosesWithWinner, OldestDueSeconds, UnknownAttempts and MaxClockErrorBoundMs.',
@@ -1640,7 +1659,7 @@ export const onlineAuction: Design = {
         part: 'Security',
         service:
           'AWS WAF on both load balancers, IAM roles per part, AWS KMS, AWS Secrets Manager for the provider’s API key, AWS CloudTrail',
-        why: 'Only the API writes bids and retractions, only the closer and the worker move settlement, only the worker calls the provider, and no role may update or delete a bid record; a replacing PutItem is prevented by the not-exists condition every put carries in code. Maximums and reserves leave the tables only in the bidder’s or seller’s own answers.',
+        why: 'Only the API writes bids and retractions, only the closer and the worker move settlement, only the worker calls the provider, and no role may update or delete a bid record; a replacing PutItem is prevented by the not-exists condition every put carries in code. Maximums and reserves stay in the backend: the API and the two stream consumers see whole rows, the live servers’ role cannot read those attributes, and a client sees a maximum or a reserve only in the bidder’s or seller’s own answers.',
         watch: 'WAF BlockedRequests per rule; CloudTrail events for secret reads and role changes.',
       },
       {
@@ -1652,7 +1671,7 @@ export const onlineAuction: Design = {
     ],
     limits: [
       'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A transactional write costs double, a cancelled transaction still consumes the units of the items it attempted, and TransactWriteItems takes up to 100 items and 4 MB.',
-      'A write or transaction that meets another transaction in progress on the same item is rejected: TransactionConflictException for a single write, TransactionCanceledException for a transaction, which the AWS SDKs do not retry. That is why the API treats a conflict like a failed condition, as a lost round it decides again.',
+      'A write or transaction that meets another transaction in progress on the same item is rejected: TransactionConflictException for a single write, TransactionCanceledException for a transaction, which the AWS SDKs do not retry. That is why the API treats a conflict like a failed condition, as a lost round it decides again. The SDKs do retry throttles and timeouts by default, with the same request; the bid transaction turns that off, so no resend carries an old time.',
       'DynamoDB condition expressions compare stored attributes with values the caller sends; there is no current-time function, so the time a bid is judged by comes from the API task.',
       'A new on-demand table sustains 4,000 writes and 12,000 reads a second; warm throughput raises that ahead of time. The default on-demand quota is 40,000 read and 40,000 write units a second per table and per global secondary index, adjustable.',
       'A global secondary index is eventually consistent, changing its key attribute costs two index writes, and an index short of capacity throttles writes to its table. The closer always rereads the row.',
@@ -1660,6 +1679,7 @@ export const onlineAuction: Design = {
       'A Query returns at most 1 MB per page; the ladder on the row keeps retractions from reading the bid log.',
       'Fargate exposes ClockErrorBound and ClockSynchronizationStatus in the task metadata, measured with Amazon Time Sync Service.',
       'An Application Load Balancer’s idle timeout defaults to 60 seconds and ranges from 1 to 4,000. HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero, and RequestCount counts only requests for which a target was chosen; that is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator. AWS WAF attaches to an ALB, CloudFront or API Gateway, not to an NLB.',
+      'An AWS WAF rate-based rule counts over a window of 1, 2, 5 or 10 minutes with a limit of at least 10 requests, aggregated by address or by custom keys such as a header or cookie value, and applies the limit approximately. That is why an account’s bids a second are limited in the API.',
       'API Gateway WebSocket APIs allow 500 new connections a second per account and Region by default, end connections after 2 hours and close idle ones after 10 minutes; each push is a call per connection. That is why they are not used here.',
       'ElastiCache metrics are per node; for nodes of 4 vCPU or more EngineCPUUtilization is the one to scale on. Sharded pub/sub needs cluster mode. Replication is asynchronous, and failover events arrive through SNS.',
       'An SQS message is at most 1 MiB, visibility lasts at most 12 hours, retention at most 14 days. A dead-letter message keeps its first enqueue time. ApproximateAgeOfOldestMessage leaves out a message received three or more times without deletion, so the dead-letter queue is watched by visible messages. SQS metrics arrive once a minute and an idle queue can take up to 15 minutes to report again.',
