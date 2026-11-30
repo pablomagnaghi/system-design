@@ -4,7 +4,7 @@ export const bookingSystem: Design = {
   slug: 'booking-system',
   title: 'Booking system for stays',
   summary:
-    'Let guests search and book stays without selling the same night twice: search from an index that may be seconds stale, one unique key per listing and night that decides every claim, a ten-minute hold while the card is authorized, and a booking that always ends confirmed and paid or released with nothing charged.',
+    'Let guests search and book stays without selling the same night twice: search from an index that may be seconds stale, one unique key per listing and night that decides every claim, a ten-minute hold while the card is authorized, and a hold that always ends confirmed or released, with money captured only for a confirmed booking and every other authorization voided.',
   difficulty: 'Hard',
   minutes: 14,
   requirements: {
@@ -12,7 +12,7 @@ export const bookingSystem: Design = {
       'Guests search listings by place, dates and number of guests, and see only stays that look free for every night of the range.',
       'A guest gets a quote for a listing and dates: a total that is honored for 15 minutes.',
       'A guest holds a stay of 1 to 30 nights for 10 minutes while paying. The hold ends as a confirmed, paid booking or is released, by the guest or by the deadline.',
-      'A guest cancels a confirmed booking before check-in and is refunded according to the cancellation policy that was shown with the quote.',
+      'A guest cancels a confirmed booking before check-in and is refunded according to the cancellation policy that was shown with the quote. The host can cancel it too, with a full refund.',
       'A host changes the price of nights and blocks or reopens nights. Nights that a guest holds or has booked cannot be blocked.',
       'A guest can read their booking at any time, so a lost answer is never a lost stay.',
     ],
@@ -57,7 +57,7 @@ export const bookingSystem: Design = {
     {
       name: 'Booking',
       description:
-        'Id, guest, listing, check-in and check-out dates, total and currency copied from the quote, the cancellation policy copied from the quote, the idempotency key of the request (unique per guest), the hold deadline, the payment attempt that confirmed it, and a state: held, confirmed, released or cancelled. A cancelled booking also carries the refund due, the time its last call to the provider began, and whether it is pending, done or in review.',
+        'Id, guest, listing, check-in and check-out dates, total and currency copied from the quote, the cancellation policy copied from the quote, the idempotency key of the request (unique per guest), the hold deadline, the payment attempt that confirmed it, and a state: held, confirmed, released or cancelled, with the time it last changed. A cancelled booking also carries the refund due, the time its last call to the provider began, and whether it is pending, done or in review.',
     },
     {
       name: 'Quote',
@@ -92,7 +92,7 @@ export const bookingSystem: Design = {
       method: 'POST',
       path: '/bookings',
       description:
-        'Body: quote, idempotencyKey. Claims every night and returns 201 with a held booking and its deadline, 10 minutes ahead. The same key from the same guest returns the same booking. 409 when a night is taken or the listing is paused, 410 when the quote has expired, 422 when the quote is not valid or covers more than 30 nights, and 503 with Retry-After when the transaction gave up after waiting 2 seconds for the listing row; the app repeats that one with the same key.',
+        'Body: quote, idempotencyKey. Claims every night and returns 201 with a held booking and its deadline, 10 minutes ahead. The same key from the same guest returns the same booking. 409 when a night is taken or the listing is paused, 410 when the quote has expired, 422 when the quote is not valid, covers more than 30 nights, or comes under a key that already belongs to a booking of another listing or other dates, 429 when the guest already has 3 holds open or has let 5 holds run out unpaid in the last 24 hours, and 503 with Retry-After when the transaction gave up after waiting 2 seconds for the listing row; the app repeats that one with the same key.',
     },
     {
       method: 'POST',
@@ -306,7 +306,7 @@ export const bookingSystem: Design = {
           p95Latency: '120 ms',
           errorRate: '0.01%',
           custom: [
-            { label: 'Authorizations / s', value: '20' },
+            { label: 'Authorizations / s', value: '~20' },
             { label: 'Authorize p95', value: '1.5 s' },
           ],
         },
@@ -532,7 +532,7 @@ export const bookingSystem: Design = {
           from: 'api',
           to: 'db',
           label: 'read booking by (Maya, k1), then claims of L7 03-12..03-15',
-          note: 'If a booking with this key exists it is returned as it is, so a repeat after a lost answer changes nothing. If any night already has a claim the answer is 409 without opening a transaction; this read sheds most losers on a popular listing, and it is not what guarantees anything.',
+          note: 'If a booking with this key exists it is returned as it is, so a repeat after a lost answer changes nothing; if the quote names another listing or other dates than that booking, the answer is 422. The same read counts the guest’s other bookings: 3 holds open, or 5 holds that ran out unpaid in the last 24 hours, are answered 429. That is a limit on abuse, not a guarantee, since requests at the same instant can pass it together. If any night already has a claim the answer is 409 without opening a transaction; this read sheds most losers on a popular listing, and it is not what guarantees anything.',
         },
         {
           from: 'api',
@@ -563,7 +563,7 @@ export const bookingSystem: Design = {
           from: 'api',
           to: 'pay',
           label: 'authorize 480, reference = attempt id, key = attempt id:authorize',
-          note: 'Timeout 10 seconds, no database transaction open. Authorized: continue. Declined: mark the attempt declined and answer 402. No answer: answer 202 "pending" and leave the attempt started; the app calls again with p1, and the provider returns the result of the first call for that key.',
+          note: 'Timeout 10 seconds, no database transaction open. Authorized: continue. Declined: mark the attempt declined and answer 402. No answer: answer 202 "pending" and leave the attempt started; the app calls again with p1, and the provider returns the result of the first call for that key. A provider that answers a repeat with a conflict while the first call is still in progress gets the same treatment: 202 again.',
         },
         {
           from: 'api',
@@ -882,7 +882,7 @@ export const bookingSystem: Design = {
           from: 'api',
           to: 'db',
           label: 'transaction: version + 1, upsert 4 rates, outbox row',
-          note: 'Rates and claims are different rows, so a price change never conflicts with a hold. It commits, and the next quote for those nights uses 150.',
+          note: 'Rates and claims are different rows, so a price change never conflicts with a hold. It commits, and the next quote for those nights uses 150. The document in the index carries no nightly rates, so the relay writes the same content under a newer version. That is deliberate: every calendar transaction follows one rule, at the cost of a few index writes a second that change nothing.',
         },
         {
           from: 'api',
@@ -1065,7 +1065,7 @@ export const bookingSystem: Design = {
         },
       ],
       choice:
-        'The outbox with versioned documents. The row only says "index listing L"; a relay task takes a batch of rows by stamping them in a short transaction that commits before anything is sent, reads the listing from the writer and writes the whole document, taken nights included, with the calendar version as external version. Delivery is at least once, made harmless by that version: when the index answers a write with a version conflict it already holds that version or a newer one, and the relay counts the row as delivered and deletes it. A task that dies between the send and the delete leaves the row pending, and it is sent again 10 seconds after its stamp. A document the index rejects for any other reason is tried five times and then parked for a person; an index that is down or throttling counts against nothing, and its rows are taken again every 10 seconds until it answers. The database stays the source of truth, and a rebuild command can refill the whole index from it.',
+        'The outbox with versioned documents. The row only says "index listing L"; a relay task takes a batch of rows by stamping them in a short transaction that commits before anything is sent, reads the listing from the writer and writes the whole document, taken nights included, with the calendar version as external version. Delivery is at least once, made harmless by that version: when the index answers a write with a version conflict it already holds that version or a newer one, and the relay counts the row as delivered and deletes it. A task that dies between the send and the delete leaves the row pending, and it is sent again 10 seconds after its stamp. A document the index rejects for any other reason is tried five times and then parked for a person; an index that is down or throttling counts against nothing, and its rows are taken again every 10 seconds until it answers. The relay writes only the taken nights from today on, by the date of the listing, so past nights leave a document the next time it is written, and no query asks for a past night. Pausing or reopening a listing goes through the same rule: it adds one to the calendar version and writes an outbox row, and the query keeps only active listings. The database stays the source of truth, and a rebuild command can refill the whole index from it.',
     },
     {
       question: 'What happens when search shows a stay that is already gone?',
@@ -1109,7 +1109,7 @@ export const bookingSystem: Design = {
         },
       ],
       choice:
-        'The unique key, with the early read in front. If 5,000 guests press book on one listing in the same second, about 25 arrive in the 5 milliseconds before the winner commits; those wait on the listing row for at most 2 seconds and then fail on the key, and the other 4,975 read the claim and get 409 at once. A rate rule at the edge limits requests per address. A date everyone wants is a different case: the load spreads over many listings, which is just the peak the system is sized for.',
+        'The unique key, with the early read in front. If 5,000 guests press book on one listing in the same second, about 25 arrive in the 5 milliseconds before the winner commits; those wait on the listing row for at most 2 seconds and then fail on the key, and the other 4,975 read the claim and get 409 at once. A rate rule at the edge limits requests per address, and the API limits holds per guest, 3 open at once and 5 that ran out unpaid in 24 hours, so one account cannot keep a listing off the market by holding it again every 11 minutes. A date everyone wants is a different case: the load spreads over many listings, which is just the peak the system is sized for.',
     },
     {
       question: 'How does a cancellation free the nights and return the money?',
@@ -1131,7 +1131,7 @@ export const bookingSystem: Design = {
         },
       ],
       choice:
-        'One transaction, then the refund. The refund amount comes from the policy copied onto the booking when it was held, so a later change of policy by the host does not reach it, and it is computed with dates in the time zone of the listing. The key of the refund is derived from the booking id, so there is one refund per booking however many times it is sent. The API sends the refund only when the payment is already captured; if it is not, the refund stays pending and the worker captures first and refunds after. If that capture is in review, no money was collected and there is nothing to return: on its next pass the worker moves the refund to review with it instead of waiting behind it, and the person who has the capture voids the authorization.',
+        'One transaction, then the refund. The refund amount comes from the policy copied onto the booking when it was held, so a later change of policy by the host does not reach it, and it is computed with dates in the time zone of the listing. The key of the refund is derived from the booking id, so there is one refund per booking however many times it is sent. The API sends the refund only when the payment is already captured; if it is not, the refund stays pending and the worker captures first and refunds after. A void would save the fees of that case, a cancellation in the seconds between the confirmation and the capture, and would add a second way to return money for it; one path was kept. If that capture is in review, no money was collected and there is nothing to return: on its next pass the worker moves the refund to review with it instead of waiting behind it, and the person who has the capture voids the authorization.',
     },
     {
       question: 'Which price does the guest pay: the one shown or the one in force at payment?',
@@ -1197,7 +1197,7 @@ export const bookingSystem: Design = {
       {
         property: 'No double sale',
         promise:
-          'A night of a listing has at most one claim, because listing plus night is the primary key of the claims table and the database refuses a second row whatever code path writes it. Holds, confirmed bookings and host blocks are all claims. An audit every 5 minutes checks that every live booking still has all its claims and that no claim points at a booking that has ended.',
+          'A night of a listing has at most one claim, because listing plus night is the primary key of the claims table and the database refuses a second row whatever code path writes it. Holds, confirmed bookings and host blocks are all claims. An audit checks the two tables against each other. Every 5 minutes it reads the bookings whose state changed in the last 15 minutes: a held or confirmed one must have a claim for each of its nights, and a released or cancelled one must have none. Once a day it checks every live booking, meaning held or confirmed with a check-out date today or later, against the claims of nights from today on. Past nights can no longer be sold and are left out.',
       },
       {
         property: 'All nights or none',
@@ -1243,7 +1243,7 @@ export const bookingSystem: Design = {
     assumes: [
       'The database enforces the primary key and applies a conditional update to one row atomically, acknowledges a commit only after it is stored across Availability Zones, and keeps every acknowledged commit through a failover.',
       'Every deadline is compared with the clock of the database writer, so API tasks and workers do not need synchronized clocks. Only the expiry of a quote is checked on a task’s own clock, where a second of error does not matter.',
-      'The payment provider honors an idempotency key for at least 24 hours, lets us look up, capture, void and refund a payment by the reference we gave it, and answers clearly when a reference has no payment.',
+      'The payment provider honors an idempotency key for at least 24 hours, lets us look up, capture, void and refund a payment by the reference we gave it, and answers clearly when a reference has no payment. A repeat under a key whose first call is still in progress gets the first result or a conflict, never a second operation.',
       'A provider call that timed out on our side after 10 seconds has been applied or dropped by the provider 50 seconds later, when the worker first asks about it.',
       'The app keeps its idempotency key and its paymentKey until it has an answer, and repeats with the same ones.',
       'The search index applies external versions: it keeps the document with the highest version it was given, and answers a write that is not newer with a version conflict.',
@@ -1413,8 +1413,8 @@ export const bookingSystem: Design = {
       },
       {
         label: 'Nights off the market in holds',
-        value: '72,000 of 730M at peak',
-        math: '30 holds/s × 600 s = 18,000 holds open × 4 nights = 72,000 nights. 2M listings × 365 = 730M nights, so about 0.01%',
+        value: 'At most 72,000 of 730M at peak',
+        math: '30 holds/s × 600 s = 18,000 holds open × 4 nights = 72,000 nights. 2M listings × 365 = 730M nights, so about 0.01%. An upper bound: it counts every hold as open for the full 10 minutes, and a paid hold ends sooner',
       },
       {
         label: 'Time until an unpaid night returns',
@@ -1429,7 +1429,7 @@ export const bookingSystem: Design = {
       {
         label: 'Provider calls in flight',
         value: '~30 at peak',
-        math: '20 authorizations/s × 1.5 s at p95 = 30 calls open at once, each followed by a short capture',
+        math: '20 authorizations/s × 1.5 s = 30 calls open at once, each followed by a short capture. An order of magnitude: it takes the p95 as the time of every call, which overstates, and leaves out declines and second presses, which add calls',
       },
       {
         label: 'A hot listing',
@@ -1494,7 +1494,7 @@ export const bookingSystem: Design = {
         part: 'Worker',
         service:
           'One Amazon ECS service on AWS Fargate with two tasks in different Availability Zones',
-        why: 'Four loops in one small service. Every second: relay outbox rows to the index and to the events topic; rows are taken per destination, each with its own batch and its own timeout of 2 seconds, so an index that is down adds at most that wait to a pass and never holds events back. Every 30 seconds: release holds more than 60 seconds past their deadline, which needs only the database. Every 30 seconds, on a loop of its own so that a slow provider cannot delay a release: settle payment attempts whose last call began more than 60 seconds ago and pending refunds whose last call is that old. Every 5 minutes: the calendar audit, on a reader. The two tasks share work with no leader and hold no database lock during a call to the provider, the index or the topic. A money step is taken by a committed update of the time of its last call, which changes the row only if that time is still more than 60 seconds old. A batch of outbox rows is taken by one short transaction that stamps them and commits, and a row taken and not deleted is taken again 10 seconds later. A task that dies leaves stamps that grow old, so its work is taken again and repeated under the same keys and versions. A release locks nothing in advance: if both tasks try the same hold, the condition lets one of them change it. After 5 provider failures in a row the money loop stops calling the provider and leaves the rest for its next pass. The service also carries the rebuild command for the index.',
+        why: 'Four loops in one small service. Every second: relay outbox rows to the index and to the events topic; rows are taken per destination, each with its own batch and its own timeout of 2 seconds, so an index that is down adds at most that wait to a pass and never holds events back. Every 30 seconds: release holds more than 60 seconds past their deadline, which needs only the database. Every 30 seconds, on a loop of its own so that a slow provider cannot delay a release: settle payment attempts whose last call began more than 60 seconds ago and pending refunds whose last call is that old. Every 5 minutes: the calendar audit, on a reader, over the bookings whose state changed in the last 15 minutes, at peak about 56,000 bookings found through an index on that time and checked against their claims by primary key; once a day the same loop checks every live booking against the claims of nights from today on. The two tasks share work with no leader and hold no database lock during a call to the provider, the index or the topic. A money step is taken by a committed update of the time of its last call, which changes the row only if that time is still more than 60 seconds old. A batch of outbox rows is taken by one short transaction that stamps them and commits, and a row taken and not deleted is taken again 10 seconds later. A task that dies leaves stamps that grow old, so its work is taken again and repeated under the same keys and versions. A release locks nothing in advance: if both tasks try the same hold, the condition lets one of them change it. After 5 provider failures in a row the money loop stops calling the provider and leaves the rest for its next pass. The service also carries the rebuild command for the index.',
         watch:
           'ECS CPUUtilization and MemoryUtilization. Custom, published every minute, also at zero: oldest hold past its deadline, oldest pending outbox row per destination, parked rows, oldest unfinished money step and steps in review. Every 5 minutes: the two counts of the audit.',
       },
@@ -1520,7 +1520,7 @@ export const bookingSystem: Design = {
       },
     ],
     limits: [
-      'An Aurora cluster volume keeps copies of the data across three Availability Zones, and a write is replicated synchronously to six storage nodes, so a reader promoted in another zone has every acknowledged commit.',
+      'An Aurora cluster volume keeps six copies of the data across three Availability Zones, and a commit is acknowledged once four of the six have it, so a reader promoted in another zone has every acknowledged commit.',
       'With a reader to promote, an Aurora failover typically restores service in less than 60 seconds and often in less than 30; with no reader, recovering the writer typically takes less than 10 minutes. That is why the cluster has readers in two other zones.',
       'Aurora Replicas are asynchronous and usually much less than 100 ms behind, and a cluster can have up to 15. A quote read from a reader can miss a claim that is milliseconds old, so nothing that decides reads a reader.',
       'In PostgreSQL a second row with the same primary key fails with a unique violation (SQLSTATE 23505) and aborts the transaction it is in, which is what makes a stay all or nothing.',
@@ -1528,15 +1528,15 @@ export const bookingSystem: Design = {
       'FOR UPDATE SKIP LOCKED skips rows that another transaction has locked. It is used in one place, the short transaction in which a relay task stamps a batch of outbox rows, so the two tasks stamp different rows without waiting for each other, and that transaction commits before anything is sent. A money step is one row: in Read Committed, the default isolation level of PostgreSQL, an update that waited for another one checks its condition again on the new version of the row, so the second of two tasks that stamp the same step changes nothing.',
       'Aurora PostgreSQL publishes CommitLatency, Deadlocks, DatabaseConnections and AuroraReplicaLag; the DML latency metrics exist only for Aurora MySQL.',
       'OpenSearch makes an indexed document searchable at the next refresh of the index, one second by default, which adds to the lag of the relay.',
-      'For search workloads the guidance is a shard count that keeps each shard between 10 and 30 GiB, and still a single shard for about 5 GiB of data; the 6 GB index here is one shard.',
+      'For search workloads the guidance is a shard count that keeps each shard between 10 and 30 GiB, and an index smaller than that is a single shard; the 6 GB index here is one shard.',
       'Multi-AZ with Standby places an OpenSearch Service domain in three Availability Zones with the nodes of one zone on standby, and requires three dedicated master nodes, data nodes in a multiple of three and at least two replicas per index. Standby nodes serve no searches, so the load test counts the nodes of two zones.',
       'OpenSearch Service takes an automated snapshot every hour and keeps up to 336 of them for 14 days. This design does not depend on them, because the index can be rebuilt from the database.',
       'OpenSearch Service sends most metrics to CloudWatch once a minute, and counters such as ThreadpoolSearchRejected restart from zero when a node is replaced.',
-      'HTTPCode_Target_5XX_Count leaves out the 5xx that the load balancer generates itself, and HTTPCode_ELB_5XX_Count exists per load balancer and is reported only in minutes that have one. So search and booking each have their own load balancer, and the error ratio adds both counts with an absent count read as zero. RequestCount counts only requests for which a target was chosen, so the ratio is missing only when RequestCount is, and that case counts as breaching.',
+      'HTTPCode_Target_5XX_Count leaves out the 5xx that the load balancer generates itself, and HTTPCode_ELB_5XX_Count exists per load balancer and is reported only in minutes that have one. So search and booking each have their own load balancer, and the error ratio adds both counts with an absent count read as zero. RequestCount counts only requests for which a target was chosen, so the ratio is missing only when RequestCount is, and that case counts as breaching. With no target left the load balancer answers 503 itself, and HTTPCode_ELB_5XX_Count is then the metric that has data, so both alarms also watch that count on its own.',
       'An Application Load Balancer closes an idle connection after 60 seconds by default. A pay call makes at most two provider calls, an authorization and then a capture or a void, each with a timeout of 10 seconds, so it waits at most 20 seconds on the provider, far inside it.',
       'An Amazon ECS service can be attached to at most five target groups; the booking service uses two.',
       'An AWS WAF rate-based rule counts over a window of 1, 2, 5 or 10 minutes and its limit can be as low as 10 requests. It slows a script on one address; it does not decide who gets a night.',
-      'An Amazon SNS message is at most 256 KiB by default, and PublishBatch takes up to 10 messages. Booking events are a few hundred bytes: ids, the state and the time.',
+      'An Amazon SNS PublishBatch request takes up to 10 messages. Booking events are a few hundred bytes, ids, the state and the time, far inside the size limit of a message.',
       'Amazon SNS reports its metrics once a minute for topics that had activity in the last six hours.',
       'A CloudWatch alarm treats missing data as missing, not breaching, breaching or ignored; the default is missing. Every alarm here states which one it uses. An alarm retrieves more datapoints than its evaluation periods and uses the real ones it still finds there, so with missing data counted as breaching a metric that goes silent pages a few periods after its last datapoint, not at the first gap.',
     ],
@@ -1545,9 +1545,9 @@ export const bookingSystem: Design = {
     {
       objective: 'No double sale',
       target:
-        'Zero live bookings without all their claims, and zero claims that point at an ended booking, on every audit over 28 days',
+        'Zero live bookings without all their claims, and zero claims that point at a released or cancelled booking, on every audit over 28 days',
       measure:
-        'Two counts from the audit query the worker runs on a reader every 5 minutes, published as custom metrics. One statement reads one snapshot, so a booking in the middle of a transaction is not miscounted.',
+        'Two counts from the audit the worker runs on a reader, published as custom metrics: every 5 minutes over the bookings whose state changed in the last 15 minutes, and once a day over every booking that is held or confirmed with a check-out date today or later and every claim of a night from today on. Each count is one statement that reads one snapshot, so a booking in the middle of a transaction is not miscounted.',
     },
     {
       objective: 'Search',
@@ -1567,6 +1567,12 @@ export const bookingSystem: Design = {
         '99% of quote, hold, release, cancel and calendar calls answered within 300 ms, and 99.9% of all booking API calls without a 5xx, over 28 days',
       measure:
         'TargetResponseTime at p99 on the target group that serves every route except pay, and (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount on the booking load balancer, with the same reading of absent and missing data as for search. A 409 is an answer, not an error, and a pay call that got no answer from the provider is a 202. A request that gave up after 2 seconds of waiting for a listing row is a 503 and counts as an error.',
+    },
+    {
+      objective: 'Pay calls',
+      target: '99% of pay calls answered within 5 s, over 28 days',
+      measure:
+        'TargetResponseTime at p99 on the pay target group. A pay call is normally an authorization, 1.5 s at p95, and a short capture. A call that waited out the 10-second timeout of the provider misses the target, so a provider outage spends this budget; Payments failing is the alarm that reports it.',
     },
     {
       objective: 'Holds released',
@@ -1592,16 +1598,16 @@ export const bookingSystem: Design = {
     {
       name: 'Calendar audit',
       metric:
-        'Custom, from the worker every 5 minutes: live bookings missing a claim plus claims of ended bookings, above 0 on any audit; missing data counts as breaching',
+        'Custom, from the worker every 5 minutes: held or confirmed bookings missing a claim plus claims of released or cancelled bookings, above 0 on any audit; missing data counts as breaching',
       meaning:
-        'A night could be sold twice, or is blocked by nobody. The unique key should make the first impossible, so this means a bug or a manual change, and it pages on the first finding. It returns to OK on the first audit that counts zero after a person has repaired the rows. An audit that stops running pages too, a few 5-minute periods after its last datapoint.',
+        'A night could be sold twice, or is blocked by nobody. The unique key should make the first impossible, so this means a bug or a manual change, and it pages on the first finding. A bug in a transaction shows within 5 minutes, because the audit reads the bookings that just changed; a manual change to rows that no transaction touched waits for the daily pass over every live booking. It returns to OK on the first audit that counts zero after a person has repaired the rows. An audit that stops running pages too, a few 5-minute periods after its last datapoint.',
     },
     {
       name: 'Search slow or failing',
       metric:
-        'On the search ALB, each over one 5-minute window: TargetResponseTime p99 above 300 ms, or (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount above 0.05%, with an absent 5XX count read as zero and a missing ratio counted as breaching',
+        'On the search ALB, each over one 5-minute window: TargetResponseTime p99 above 300 ms, or (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount above 0.05%, with an absent 5XX count read as zero and a missing ratio counted as breaching; or HTTPCode_ELB_5XX_Count (sum) above 50 in one 1-minute period, where an absent count is not breaching',
       meaning:
-        'Guests are waiting or getting errors on search: the index is overloaded, a node is gone or search tasks are down. 300 ms is below the 400 ms target and 0.05% is half the error rate the target allows. The load balancer publishes these, so they work with every search task dead; the ratio is missing only when no request reached a target, and that fires too, a few windows later than a breach with data, because the alarm first uses the real datapoints it still has. If that takes three windows, a total outage runs 15 minutes before the page, more than a third of the 40.3 minutes of total outage that the error target allows in 28 days (0.1% of 40,320 minutes, at an even request rate).',
+        'Guests are waiting or getting errors on search: the index is overloaded, a node is gone or search tasks are down. 300 ms is below the 400 ms target and 0.05% is half the error rate the target allows. The load balancer publishes these, so they work with every search task dead. When no target is left the load balancer answers 503 itself and RequestCount is absent, so the ratio is missing; the count of load balancer 5xx has data in exactly that case and pages within about 2 minutes. The missing ratio is the backstop: it fires too, a few windows later, because the alarm first uses the real datapoints it still has. Waiting for it alone could cost 15 of the 40.3 minutes of total outage that the error target allows in 28 days (0.1% of 40,320 minutes, at an even request rate), which is why the count is there.',
     },
     {
       name: 'Search cluster unhealthy',
@@ -1615,14 +1621,14 @@ export const bookingSystem: Design = {
       metric:
         'Custom, from the worker every minute: age of the oldest pending index row in the outbox above 5 s for 2 periods in a row; missing data counts as breaching',
       meaning:
-        'Search is falling behind the calendar. The threshold is half the 10-second target, but the metric comes once a minute and the alarm needs two periods, so it pages within about 2 minutes of the lag starting, and the changes of that window have already missed 10 seconds. That spends a small part of the budget: at an even rate, 1% of the changes of 28 days is about 6.7 hours of them. The index is refusing or slow, or the relay is down; a dead relay publishes nothing, which pages a few minutes after its last datapoint. Guests see more "no longer available" at the quote; no booking is wrong.',
+        'Search is falling behind the calendar. The threshold is half the 10-second target, but the metric comes once a minute and the alarm needs two periods, so it pages within about 2.5 minutes of the lag starting, and the changes of that window have already missed 10 seconds. That spends a small part of the budget: at an even rate, 1% of the changes of 28 days is about 6.7 hours of them. The index is refusing or slow, or the relay is down; a dead relay publishes nothing, which pages a few minutes after its last datapoint. Guests see more "no longer available" at the quote; no booking is wrong.',
     },
     {
       name: 'Events behind',
       metric:
         'Custom, from the worker every minute: age of the oldest pending event row in the outbox above 30 s for 2 periods in a row; missing data counts as breaching',
       meaning:
-        'Confirmation emails and host notifications are late. The threshold is half the 1-minute target; with a metric once a minute and two periods it pages within about 3 minutes of the lag starting, so the events of that window are already late, out of a budget of about 6.7 hours of events in 28 days. Usually the topic is rejecting publishes or the worker is down; a silent worker pages a few minutes after its last datapoint.',
+        'Confirmation emails and host notifications are late. The threshold is half the 1-minute target; with a metric once a minute and two periods it pages within about 2.5 minutes of the lag starting, so the events of that window are already late, out of a budget of about 6.7 hours of events in 28 days. Usually the topic is rejecting publishes or the worker is down; a silent worker pages a few minutes after its last datapoint.',
     },
     {
       name: 'Outbox rows parked',
@@ -1634,9 +1640,9 @@ export const bookingSystem: Design = {
     {
       name: 'Booking slow or failing',
       metric:
-        'On the booking ALB, each over one 5-minute window: TargetResponseTime p99 above 200 ms on the target group without pay, or (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount of the load balancer above 0.05%, with an absent 5XX count read as zero and a missing ratio counted as breaching',
+        'On the booking ALB, each over one 5-minute window: TargetResponseTime p99 above 200 ms on the target group without pay, or (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount of the load balancer above 0.05%, with an absent 5XX count read as zero and a missing ratio counted as breaching; or HTTPCode_ELB_5XX_Count (sum) above 50 in one 1-minute period, where an absent count is not breaching',
       meaning:
-        'Quotes, holds or cancellations are slow or failing: the database is busy or failing over, or API tasks are down. 200 ms is below the 300 ms target and 0.05% is half the allowed error rate. A provider outage does not fire this one, because pay answers 202 "pending" then; Payments failing covers it. A missing ratio pages a few windows later than a breach with data, as on search, and three windows cost the same 15 of 40.3 minutes.',
+        'Quotes, holds or cancellations are slow or failing: the database is busy or failing over, or API tasks are down. 200 ms is below the 300 ms target and 0.05% is half the allowed error rate. A provider outage does not fire this one, because pay answers 202 "pending" then; Payments failing covers it. With every API task dead the ratio is missing, as on search: the count of load balancer 5xx pages within about 2 minutes, and the missing ratio is the backstop a few windows later.',
     },
     {
       name: 'Database busy',
