@@ -6,25 +6,25 @@ export const urlShortener: Design = {
   summary:
     'Turn long links into short codes and redirect most clicks in under ten milliseconds, with codes that never collide, reads that scale far beyond writes and click counts that never slow a redirect down.',
   difficulty: 'Easy',
-  minutes: 8,
+  minutes: 14,
   requirements: {
     functional: [
       'Create a short link for a long URL, optionally with a custom alias and an expiry date.',
       'Redirect anyone who opens the short link to the original URL.',
-      'Show the owner how many times a link was clicked.',
+      'Show the owner their links and how many times each was clicked.',
     ],
     nonFunctional: [
       'Redirects in under ten milliseconds at the server (p95), at a peak of about a hundred thousand per second.',
-      'Reads outnumber writes by about a hundred to one; billions of links stored over time.',
+      'Reads outnumber writes by about a hundred to one; tens of billions of links stored over five years.',
       'Codes are unique and short: seven characters or fewer.',
-      'Redirects stay up even when link creation or analytics are degraded.',
-      'Only authenticated, rate-limited callers create links; only the owner sees stats; only the owner, or the trust team through an audited admin role, deletes a link. An acknowledged takedown stops redirects within a minute while the cache accepts writes; if it does not, the bound is the 6-hour cache TTL.',
+      'Redirects stay up even when link creation or analytics are degraded: 99.99% of redirect requests are answered without a server error.',
+      'Only authenticated callers create links, each limited to about 100 creates a minute; only the owner sees stats; only the owner, or the trust team through an audited admin role, deletes a link. An acknowledged takedown stops redirects within a minute while the cache accepts writes; if it does not, the bound is the 6-hour cache TTL.',
     ],
     outOfScope: [
       'Spam and malware scanning of target URLs (a separate pipeline would check them and call the takedown path).',
       'Editing the target of an existing link, which would break the rule that links are immutable and safe to cache for hours.',
       'Custom domains per customer, QR codes and link-in-bio pages.',
-      'Rich analytics such as unique visitors, referrers and funnels; the design counts clicks per link with coarse context.',
+      'Rich analytics such as unique visitors, referrers and funnels; the design counts clicks per link and nothing more.',
       'Accounts, plans and billing.',
     ],
   },
@@ -34,13 +34,32 @@ export const urlShortener: Design = {
       description: 'Short code, long URL, owner, creation time and an optional expiry.',
     },
     { name: 'ID range', description: 'A block of numeric IDs leased to one server at a time.' },
-    { name: 'Click', description: 'A code, a timestamp and coarse context such as country.' },
+    {
+      name: 'Click',
+      description: 'A code and a timestamp, one event per redirect, sent best effort.',
+    },
+    {
+      name: 'Click count',
+      description: 'One row per clicked link: the code and the sum of its clicks so far.',
+    },
+    {
+      name: 'Idempotency record',
+      description:
+        'A caller and its idempotency key mapped to the code chosen for that create, kept for 24 hours.',
+    },
   ],
   api: [
     {
       method: 'POST',
       path: '/links',
-      description: 'Body: long URL, optional alias and expiry. Returns the short code.',
+      description:
+        'Body: long URL, optional alias and expiry, and an optional idempotency key that makes a retry return the first code instead of a second one. Returns the short code.',
+    },
+    {
+      method: 'GET',
+      path: '/links',
+      description:
+        'Owner only. The caller’s own links, newest first, a page at a time, read from the index by owner.',
     },
     {
       method: 'GET',
@@ -65,6 +84,7 @@ export const urlShortener: Design = {
     'On a click, the redirect service looks the code up in a cache and falls back to the store on a miss.',
     'It answers with a redirect and emits a click event without waiting for it.',
     'A consumer aggregates click events into per-link counts for the stats endpoint.',
+    'On delete, the shorten service queues a follow-up, marks the link deleted in the store and overwrites its cache entry, so the code answers 410 from then on.',
   ],
   highLevel: {
     label: 'Create a link, then follow a click',
@@ -144,7 +164,7 @@ export const urlShortener: Design = {
           ['gateway', 'shorten'],
         ],
         short: 'Create',
-        metrics: { users: '10K', requestsPerSecond: '20', p95Latency: '40 ms', errorRate: '0%' },
+        metrics: { users: '10K', requestsPerSecond: '2', p95Latency: '40 ms', errorRate: '0%' },
         load: { shorten: 10 },
       },
       {
@@ -152,11 +172,11 @@ export const urlShortener: Design = {
         narration:
           'Each shorten server leases a block of, say, ten thousand IDs from the allocator and hands them out locally. The next free ID is encoded in base 62, so seven characters cover trillions of links.',
         tradeoff:
-          'A counter guarantees uniqueness without checking the store, as long as the allocator durably records each lease before it hands the range out, and leasing ranges means the allocator is touched once every ten thousand links. The cost is that codes are sequential and guessable, and a crashed server wastes the rest of its range; both are usually acceptable, and a reversible shuffle can hide the order.',
+          'A counter makes generated codes unique among themselves with no read before the write, as long as the allocator durably records each lease before it hands the range out, and leasing ranges means the allocator is touched once every ten thousand links. The put-if-absent of the next stage stays as the net for custom aliases. The cost is that codes are sequential and guessable, and a crashed server wastes the rest of its range; both are usually acceptable, and a reversible shuffle can hide the order.',
         nodes: ['shorten', 'ids'],
         travel: [['shorten', 'ids']],
         short: 'Next ID',
-        metrics: { users: '10K', requestsPerSecond: '20', p95Latency: '40 ms', errorRate: '0%' },
+        metrics: { users: '10K', requestsPerSecond: '2', p95Latency: '40 ms', errorRate: '0%' },
         load: { shorten: 12, ids: 3 },
       },
       {
@@ -168,7 +188,7 @@ export const urlShortener: Design = {
         nodes: ['shorten', 'store'],
         travel: [['shorten', 'store']],
         short: 'Store',
-        metrics: { users: '10K', requestsPerSecond: '20', p95Latency: '40 ms', errorRate: '0%' },
+        metrics: { users: '10K', requestsPerSecond: '2', p95Latency: '40 ms', errorRate: '0%' },
         load: { shorten: 12, store: 5 },
       },
       {
@@ -190,7 +210,7 @@ export const urlShortener: Design = {
       {
         title: 'A link goes viral',
         narration:
-          'One link is shared widely and clicks climb to about 100K a second, the peak the design is sized for (about 2.5 times its 40K average). Every click is still a read on the link store, and the partition that holds the viral code saturates: latency climbs and some redirects time out.',
+          'One link is shared widely and clicks climb to about 100K a second, the peak the design is sized for (about 2.5 times its 40K average). Every click is still a read on the link store, and the partition that holds the viral code saturates: latency climbs and most redirects of the viral link are throttled or time out.',
         tradeoff:
           'Adding store nodes barely helps, because every one of those reads targets the same key on the same partition. Reads outnumber writes by orders of magnitude and a few codes take most of them, which is exactly the shape a cache is built for.',
         nodes: ['gateway', 'redirect', 'store'],
@@ -204,7 +224,7 @@ export const urlShortener: Design = {
           users: '10M',
           requestsPerSecond: '100K',
           p95Latency: '1.8 s',
-          errorRate: '6%',
+          errorRate: '60%',
           alerts: ['p95Latency', 'errorRate'],
         },
         load: { redirect: 70, store: 98 },
@@ -235,7 +255,7 @@ export const urlShortener: Design = {
         narration:
           'On a miss, the redirect service itself reads the code from the link store and writes it into the cache; the cache never calls the store, and the miss edge is drawn from the cache only because the lookup carries on past it. Unknown codes are cached too, as a short-lived "not found", so repeated bad codes do not reach the store.',
         tradeoff:
-          'Filling on a miss (cache-aside) keeps the cache filled with exactly what people click. Negative caching protects the store from scanners guessing codes, at the risk of a brand new link answering 404 for up to 30 seconds if someone guessed it before it was created.',
+          'Filling on a miss (cache-aside) keeps the cache filled with exactly what people click. Negative caching protects the store from scanners guessing codes, at the risk of a brand new link answering 404 for up to 30 seconds if someone asked for its code before it was created. With a custom alias that someone is usually the owner, opening the alias to see whether it is free, so a create with an alias also deletes any "not found" entry for its code; the 30 seconds remain as the bound when that delete is lost or a fill lands just after it.',
         nodes: ['redirect', 'cache', 'store'],
         travel: [
           ['redirect', 'cache'],
@@ -253,7 +273,7 @@ export const urlShortener: Design = {
       {
         title: 'Answer with a temporary redirect',
         narration:
-          'The service returns a 302 with the long URL in the Location header. Expired and deleted links answer 410 Gone, and codes that never existed answer 404.',
+          'The service returns a 302 with the long URL in the Location header and Cache-Control: private, no-store, so neither the browser nor the edge keeps the answer. Expired and deleted links answer 410 Gone, and codes that never existed answer 404.',
         tradeoff:
           'A permanent 301 lets browsers and edges cache the redirect, which saves load but hides every repeat click from analytics and makes expiry unreliable. A 302 keeps every click visible and expiry honest, at the cost of serving every click ourselves.',
         nodes: ['redirect', 'client'],
@@ -352,7 +372,7 @@ export const urlShortener: Design = {
           from: 'alb',
           to: 'svc',
           label: 'forward with user id',
-          note: 'The service applies the per-caller rate limit on the verified user ID, since an ALB does not rate limit and the WAF rule in front only caps each source IP. It then validates and normalizes the URL: scheme http or https only, length capped.',
+          note: 'The service applies the per-caller rate limit, about 100 creates a minute, on the verified user ID, since an ALB does not rate limit and the WAF rule in front only caps each source IP. The count is one DynamoDB item per caller and minute, raised with an atomic ADD, so the limit holds across the shorten tasks. It then validates and normalizes the URL: scheme http or https only, length capped.',
         },
         {
           from: 'svc',
@@ -370,13 +390,13 @@ export const urlShortener: Design = {
           from: 'svc',
           to: 'links',
           label: 'PutItem code=k3XbQ9a if attribute_not_exists',
-          note: 'The same conditional write settles a custom alias race. If a generated code hits an existing alias, the server skips that ID and takes the next. DynamoDB acknowledges once a quorum of its replicas, which sit in different zones, has the write.',
+          note: 'The same conditional write settles a custom alias race. If a generated code hits an existing alias, the server skips that ID and takes the next. After an alias is written, the server deletes any cached "none" entry for it, so an owner who opened the alias a moment ago to see whether it was free does not get a 404 for the next 30 seconds. DynamoDB acknowledges once a quorum of its replicas, which sit in different zones, has the write.',
         },
         {
           from: 'svc',
           to: 'ana',
           label: '201 sho.rt/k3XbQ9a',
-          note: 'A timed-out create retried without an idempotency key gets a new code; the first link, if it was written, is a harmless orphan.',
+          note: 'A timed-out create retried without an idempotency key gets a new code; the first link, if it was written, is a harmless orphan. With the key, the retry gets the first code back.',
           style: 'reply',
         },
       ],
@@ -400,7 +420,7 @@ export const urlShortener: Design = {
           from: 'bruno',
           to: 'edge',
           label: 'GET /k3XbQ9a',
-          note: 'TLS ends at the edge. WAF rate rules slow down scanners walking the code space. The 302 is not cached at the edge in this version, so every click reaches the service and is counted.',
+          note: 'TLS ends at the edge. WAF rate rules slow down scanners walking the code space. The redirect behavior uses a cache policy with caching disabled, and the answer carries Cache-Control: private, no-store, so in this version every click reaches the service and is counted. Left to a default TTL, the edge would keep a 302 and go on serving it after a takedown.',
         },
         {
           from: 'edge',
@@ -431,8 +451,8 @@ export const urlShortener: Design = {
         {
           from: 'redir',
           to: 'stream',
-          label: 'PutRecords batch {code, time, country}',
-          note: 'After the answer, from a small bounded buffer, aggregated into large records. If the stream is slow and the buffer fills, events are dropped; the redirect never waits.',
+          label: 'PutRecords batch {code, time}',
+          note: 'After the answer, from a small bounded buffer, aggregated into large records. If the stream is slow and the buffer fills, events are dropped; the redirect never waits. Each call is attempted once, with the SDK’s automatic retries turned off: a call that timed out may have been written, and sending it again would count those clicks twice. Only the records that the response marks as failed, which were not written, go back into the buffer.',
           style: 'async',
         },
       ],
@@ -495,6 +515,7 @@ export const urlShortener: Design = {
         { id: 'stream', label: 'Click stream', service: 'Kinesis Data Streams' },
         { id: 'agg', label: 'Aggregator', service: 'ECS, one worker per shard' },
         { id: 'db', label: 'Click counts', service: 'Aurora PostgreSQL' },
+        { id: 'svc', label: 'Shorten service', service: 'ECS Fargate' },
         { id: 'ana', label: 'Ana’s dashboard', service: 'Client' },
       ],
       steps: [
@@ -509,19 +530,25 @@ export const urlShortener: Design = {
           from: 'agg',
           to: 'agg',
           label: 'sum by code for 5 s',
-          note: 'Thousands of clicks on one viral code become one row update.',
+          note: 'Thousands of clicks on one viral code become one row update. A code clicked a few times a day gains nothing from the window: each of its clicks is still a row of its own, and those rows are what the counts writer is sized for.',
         },
         {
           from: 'agg',
           to: 'db',
           label: 'BEGIN; upsert counts; UPDATE offsets SET seq=:new WHERE seq=:start; COMMIT',
-          note: 'The stream position advances in the same transaction as the counts, and only if it still equals the position this batch started from (WHERE shard=:s AND seq=:start). Two workers can hold one shard for a moment while it moves between them; the slower one updates zero rows and rolls back, so a batch is never added twice. After a crash the worker resumes from the stored position and skips records at or below it, so none is skipped either. A batch always ends on a whole Kinesis record, so a record that packs many events is counted in full or not at all.',
+          note: 'The stream position advances in the same transaction as the counts, and only if it still equals the position this batch started from (WHERE shard=:s AND seq=:start). Two workers can hold one shard for a moment while it moves between them; the slower one updates zero rows and rolls back, so a batch is never added twice. After a crash the worker resumes from the stored position and skips records at or below it, so none is skipped either. A batch always ends on a whole Kinesis record, so a record that packs many events is counted in full or not at all. The rows of a batch are upserted in code order: sixteen transactions touch overlapping rows, the viral code in every one, and taking row locks in one order makes them wait for each other instead of deadlocking.',
         },
         {
           from: 'ana',
-          to: 'db',
+          to: 'svc',
           label: 'GET /links/k3XbQ9a/stats',
-          note: 'Served from the counts table through the shorten service, owner only, a few seconds behind real time.',
+          note: 'The link API checks that the caller owns the link before it reads anything.',
+        },
+        {
+          from: 'svc',
+          to: 'db',
+          label: 'SELECT clicks WHERE code = k3XbQ9a',
+          note: 'One row by primary key from the counts table, a few seconds behind real time.',
         },
       ],
     },
@@ -569,7 +596,7 @@ export const urlShortener: Design = {
           from: 'retry',
           to: 'svc',
           label: 'after 10 s: SET marker again, GET /k3XbQ9a expects 410',
-          note: 'A worker reads the row with a consistent read. If it is deleted, the worker writes the marker again and requests the code through the redirect path, where local caches have aged out by then, and removes the message only on a 410. If it is not deleted, the store write may still be in flight, so the message is left for its next receive. SQS delivers it up to 3 times, 10 s apart; a row still not deleted on the third means the delete failed, and the worker removes the message. A message that never sees a 410 moves to a dead-letter queue, which raises the alarm, since the fallback bound is the 6-hour TTL. Delivery is at least once, made harmless because both actions are idempotent.',
+          note: 'A worker reads the row with a consistent read. If it is deleted, the worker writes the marker again and requests the code through the redirect path, where local caches have aged out by then, and removes the message only on a 410. That request reaches one redirect server of about 30, which is enough: a local entry lives a few seconds, so 10 s after the delete every server reads the same shared entry. If it is not deleted, the store write may still be in flight, so the message is left for its next receive. SQS delivers it up to 3 times, 10 s apart; a row still not deleted on the third means the delete failed, and the worker removes the message. A message that never sees a 410 moves to a dead-letter queue, which raises the alarm, since the fallback bound is the 6-hour TTL. Delivery is at least once, made harmless because both actions are idempotent.',
           style: 'async',
         },
       ],
@@ -587,7 +614,7 @@ export const urlShortener: Design = {
         {
           name: 'Random code with a collision check',
           pros: 'Codes are unguessable and spread evenly.',
-          cons: 'Every insert is a conditional write, and retries grow as the space fills.',
+          cons: 'Any insert can collide, so the conditional write can fail, and retries grow as the space fills.',
         },
         {
           name: 'Counter with leased ranges, base 62',
@@ -609,7 +636,7 @@ export const urlShortener: Design = {
         {
           name: '302 temporary',
           pros: 'Every click reaches us, so it can be counted, and expiry or takedown takes effect once cached entries are invalidated or expire.',
-          cons: 'Every click costs a request to our servers.',
+          cons: 'Every click costs a request to our servers and a request charge at the edge.',
         },
       ],
       choice:
@@ -675,7 +702,7 @@ export const urlShortener: Design = {
         {
           name: 'A managed key-value store (DynamoDB)',
           pros: 'Partitioned by code, conditional writes, each write acknowledged by a quorum of replicas spread over three zones, and no servers to run.',
-          cons: 'One partition serves about 3,000 reads a second, so a viral key needs the cache; queries by owner need a secondary index.',
+          cons: 'One partition serves about 3,000 strongly consistent reads a second, so a viral key needs the cache; queries by owner need a secondary index.',
         },
       ],
       choice:
@@ -716,7 +743,7 @@ export const urlShortener: Design = {
       {
         property: 'Durability of a created link',
         promise:
-          'A link is acknowledged only after the store has written it to a quorum of replicas in different zones. A create that fails or times out may or may not exist, and a retry gets a new code rather than a duplicate of the old one.',
+          'A link is acknowledged only after the store has written it to a quorum of replicas in different zones. A create that fails or times out may or may not exist. A retry without an idempotency key gets a new code; with the key it gets the first code back.',
       },
       {
         property: 'Redirect freshness',
@@ -726,7 +753,7 @@ export const urlShortener: Design = {
       {
         property: 'Click counting',
         promise:
-          'Best effort into the stream: the redirect server emits each event at most once and drops it if the stream is unavailable. From the stream to the counts, events are processed at least once, made harmless by advancing each shard position in the same transaction as the counts it produced, and only if the position is still where the batch started. Counts can therefore run low, never high.',
+          'Best effort into the stream: the redirect server emits each event at most once (it sends again only the records the stream reported as rejected, never a call whose outcome it does not know) and drops it if the stream is unavailable. From the stream to the counts, events are processed at least once, made harmless by advancing each shard position in the same transaction as the counts it produced, and only if the position is still where the batch started. Counts can therefore run low, never high.',
       },
       {
         property: 'Redirect availability',
@@ -740,12 +767,13 @@ export const urlShortener: Design = {
       'Server clocks are synchronized to well under a second, since expiry is compared against local time.',
       'Links are immutable apart from deletion and expiry, which is what makes hours-long caching safe.',
       'Link popularity is heavily skewed, so a cache far smaller than the store answers most clicks.',
+      'The click producer never repeats a call whose outcome is unknown: automatic client retries are off for PutRecords, and only records the response marks as failed are sent again, which is safe because they were not written.',
     ],
     doesNotGuarantee: [
       'Unguessable codes. The shuffle hides creation order but is not a secret; private links need long random tokens or an access check.',
       'Exact click counts. Events are dropped when the stream is down or a redirect server dies with events still in memory, so counts are not fit for billing.',
       'Instant takedown. A deleted link can redirect for a few seconds, and for up to the 6-hour TTL in the worst case of an invalidation that never lands.',
-      'One code per URL. Shortening the same URL twice, or retrying a timed-out create, gives two codes.',
+      'One code per URL. Shortening the same URL twice, or retrying a timed-out create without an idempotency key, gives two codes.',
       'Dense IDs. A crashed or restarted server abandons the rest of its range.',
     ],
   },
@@ -753,11 +781,20 @@ export const urlShortener: Design = {
     {
       scenario: 'A shared cache node is lost, or the whole cache restarts cold.',
       impact:
-        'The clicks that node answered become store reads. Losing the entire cache sends close to the full click rate to a store sized for the miss rate, so latency climbs and some redirects time out, as in the viral stage.',
+        'The clicks that node answered become store reads. Losing the entire cache sends close to the full click rate to a store sized for the miss rate, so latency climbs and, until the cache refills, the reads the table does not accept are throttled or shed, as in the viral stage.',
       detection:
         'The share of redirects the redirect service answers without a store read falling below 90%, with a failed cache read counted as a miss, and store read latency and throttled reads rising at the same time.',
       recovery:
         'A node loss affects only that shard’s slots, and its replica takes over with whatever was replicated. Local caches keep the hottest codes for a few seconds, each redirect server collapses concurrent misses for one code into a single store read, and a cap on in-flight store reads sheds the excess as fast errors. The cache refills from clicks within minutes; no data is lost because the cache holds nothing the store does not.',
+    },
+    {
+      scenario: 'The link store is unavailable, or throttles reads across the whole table.',
+      impact:
+        'Codes already in a cache keep redirecting, about 95% of clicks, for as long as their entries last, at most the 6-hour TTL. Misses fail with a 503, creates and deletes fail, and the allocator, an item in the same service, fails with them.',
+      detection:
+        'DynamoDB SystemErrors and ReadThrottleEvents on the links table, and the Redirect errors alarm, since failed misses alone put the 5xx ratio far above its 0.005%.',
+      recovery:
+        'A read that fails is answered as an error and is never cached as "none", so no live link turns into a 404 once the store is back. The cap on in-flight store reads keeps failing misses fast instead of letting them pile up. Throttling after a jump in misses passes as the on-demand table adapts and the cache refills. An outage of the service in the region lasts until it returns, which is the case that replicating the table to more regions at 10x removes.',
     },
     {
       scenario:
@@ -767,16 +804,17 @@ export const urlShortener: Design = {
       detection:
         'A gap between IDs leased and links stored, tracked as a ratio. It needs no alarm unless it grows, which would point at a crash loop burning ranges.',
       recovery:
-        'The restarted server leases a fresh range; the old one is never reissued. The orphan link is valid and harmless and stays until it expires. A caller that cannot tolerate duplicates sends an idempotency key: before the link, the server writes an item keyed by caller and key that holds the chosen code, with a put-if-absent, and a retry that finds that item reuses its code, so the link is written once.',
+        'The restarted server leases a fresh range; the old one is never reissued. The orphan link is valid and harmless and stays until it expires. A caller that cannot tolerate duplicates sends an idempotency key: before the link, the server writes an item keyed by caller and key that holds the chosen code, with a put-if-absent, and the link item carries the key. A retry that finds that item reuses its code and repeats the link write; if the put-if-absent then fails on a link with the same owner and key, the first attempt wrote it, and the retry returns that link instead of skipping the ID. So the link is written once. Idempotency items live for 24 hours in a small table of their own with a TTL, and an item older than that is ignored even if the TTL has not removed it yet.',
     },
     {
-      scenario: 'The allocator fails over to a replica.',
+      scenario:
+        'The allocator is unavailable, or a counter that is not durably replicated fails over.',
       impact:
-        'Shorten servers keep creating from the ranges they already hold, which at 400 creates a second lasts tens of seconds, a minute or two at best, then creates fail; redirects are unaffected. If the high-water mark were replicated asynchronously, the new primary could issue a range a second time.',
+        'Shorten servers keep creating from the ranges they already hold, which at 400 creates a second lasts tens of seconds, a minute or two at best, then creates fail; redirects are unaffected. That is the course of an error confined to the allocator, such as its table being throttled or a permission removed: as a DynamoDB item it has no failover of its own to watch, and an outage of the whole service stops the link writes at the same moment. The failover risk belongs to a counter we would run ourselves: if its high-water mark were replicated asynchronously, the new primary could issue a range a second time.',
       detection:
         'Lease error rate and lease latency for the outage, and the creation alarm once the held ranges run out and creates start failing. For a reissued range, a counter of put-if-absent conflicts on generated codes, which is otherwise near zero and alarms on any burst.',
       recovery:
-        'Because every increment is acknowledged by a quorum, the new primary continues from the last recorded mark. If a range is reissued anyway, the conditional insert rejects each duplicate, the server abandons the range and leases another, and no link is overwritten.',
+        'Because every increment is acknowledged by a quorum, the counter continues from the last recorded mark whichever replica answers next. If a range is reissued anyway, the conditional insert rejects each duplicate, the server abandons the range and leases another, and no link is overwritten.',
     },
     {
       scenario:
@@ -806,6 +844,15 @@ export const urlShortener: Design = {
       recovery:
         'A restarted consumer resumes from the offset stored with the counts, so a batch that was applied is not applied again and one that was not is replayed. If two workers hold the same shard for a moment, the conditional offset update lets only one of them commit. Lag is worked off with the headroom each worker has, about 10K events a second against the 6,250 a shard receives at peak; past that, shards are split and each new shard gets a worker.',
     },
+    {
+      scenario: 'The counts database fails over, or its writer cannot keep up with the upserts.',
+      impact:
+        'Stats go stale, and the stats endpoint fails for the length of a failover. No redirect is affected, because nothing on the redirect path touches the counts.',
+      detection:
+        'Aurora CommitLatency, and the counts lag growing on every shard at once (a single stuck worker shows on one shard only), then the Counts falling behind alarm.',
+      recovery:
+        'A transaction that fails or is cut off by the failover commits neither its counts nor its position, so each worker repeats its batch from the stored position and nothing is added twice. Meanwhile clicks wait in the stream, and none is lost inside the 7-day retention. A writer that is too small is replaced by a larger instance. The step after that is fewer rows, by lengthening the 5-second window, and then splitting the counts table by code across several writers.',
+    },
   ],
   capacity: {
     assumptions: [
@@ -815,6 +862,7 @@ export const urlShortener: Design = {
       'About 100 million distinct codes are clicked on a given day, and a cached entry takes about 300 bytes.',
       'A click event is about 100 bytes and the stream retains seven days.',
       'A redirect server handles about 5,000 requests per second when most are cache hits.',
+      'About half of the average click rate goes to codes clicked too rarely for two of their clicks to meet in one 5-second batch; a count row takes about 100 bytes with its index entry.',
     ],
     estimates: [
       {
@@ -830,12 +878,12 @@ export const urlShortener: Design = {
       {
         label: 'Link storage',
         value: '~32 TB logical, ~95 TB replicated',
-        math: '63B links × 500 bytes ≈ 32 TB; × 3 replicas ≈ 95 TB. The estimate counts every link ever created, because expired and deleted links stay as tombstones. A managed store bills the logical 32 TB; the 95 TB applies only when we run the replicas ourselves.',
+        math: '63B links × 500 bytes ≈ 32 TB; × 3 replicas ≈ 95 TB. The estimate counts every link ever created, because expired and deleted links stay as tombstones. A managed store bills the logical 32 TB; the 95 TB applies only when we run the replicas ourselves. The index by owner holds keys only, about 100 bytes a link, and adds about 6 TB that is billed the same way.',
       },
       {
         label: 'Cache memory',
-        value: '~30 GB for a day of active codes',
-        math: '100M distinct codes × 300 bytes = 30 GB, against 63B × 500 bytes in the store: about 0.1% of the data.',
+        value: '~30 GB at most, sized for a day of active codes',
+        math: '100M distinct codes × 300 bytes = 30 GB, against 63B × 500 bytes in the store: about 0.1% of the data. It is an upper bound: an entry lives 6 hours and is not refreshed by hits, so the cache never holds a full day of codes.',
       },
       {
         label: 'Store reads at peak',
@@ -848,6 +896,11 @@ export const urlShortener: Design = {
         math: '100,000 events/s × 100 bytes = 10 MB/s. 3.5B/day × 100 bytes = 350 GB/day × 7 days ≈ 2.5 TB before replication. 100K/s ÷ ~10K/s per consumer = 10, rounded up to 16 for headroom and so the stream can later double by splitting every shard in two.',
       },
       {
+        label: 'Count writes',
+        value: '~20K row upserts per second into one writer, up to ~6 TB of counts in five years',
+        math: '3.5B clicks/day ÷ 100M codes = 35 clicks per code per day, so most codes never repeat inside a 5-second batch on one of 16 shards. Half of 40,000 clicks/s = 20,000 rows/s; × 5 s ÷ 16 workers ≈ 6,000 rows per transaction. The viral peak adds almost nothing, because it sums to one row per batch. At most one row per link, and only for links that were clicked: 63B × 100 bytes ≈ 6 TB as an upper bound, in a table partitioned by a hash of the code so that no single index holds all of it.',
+      },
+      {
         label: 'Redirect fleet',
         value: '~30 servers across three zones',
         math: '100,000/s ÷ 5,000/s per server = 20 servers; × 1.5 so that losing one zone of three still leaves 20.',
@@ -855,10 +908,10 @@ export const urlShortener: Design = {
     ],
     implications: [
       'Reads outnumber writes 100 to 1 and the active set is about 0.1% of the data, so a cache that fits on a few nodes takes about 95% of the read load. The store is sized for storage and the miss rate, not for the click rate.',
-      'The store must survive a cold cache badly but not fatally: 100K reads per second against capacity planned for 5K is why miss coalescing and load shedding exist.',
+      'The store must survive a cold cache badly but not fatally: 100K reads per second against an on-demand table whose peak has been about 5K, and which accepts on the order of 10K at once (double its previous peak, or the 12,000 a new table starts with), is why miss coalescing and load shedding exist.',
       'Five years of links use under 2% of the seven-character space, so codes are never reused and abandoned ranges cost nothing that matters.',
       'At 400 creates per second and 10,000 IDs per lease, the allocator sees one request every 25 seconds. It can be a single small replicated counter, and it never needs to scale.',
-      'Clicks are the largest write stream by two orders of magnitude (40K per second against 400), which is why they go to a log and are aggregated in batches rather than written as rows.',
+      'Clicks are the largest write stream by two orders of magnitude (40K per second against 400), which is why they go to a log and are aggregated in batches rather than written as rows. Batching only folds the popular codes, though: about 20K rows a second still reach the counts database, all through one Aurora writer, in 16 transactions of about 6,000 rows every 5 seconds. Each batch is sorted by code before the upsert, so the overlapping transactions take row locks in one order and cannot deadlock.',
       'One viral link can be most of the click stream. Counts are sums, so events are spread across partitions at random rather than keyed by code, and the aggregator groups by code; no partition becomes hot.',
     ],
   },
@@ -870,7 +923,7 @@ export const urlShortener: Design = {
       {
         part: 'Edge',
         service: 'Amazon Route 53, Amazon CloudFront and AWS WAF',
-        why: 'The short domain, TLS close to users, and rate rules that slow scanners walking the code space. 302s are not cached at the edge until 10x.',
+        why: 'The short domain, TLS close to users, and rate rules that slow scanners walking the code space. The redirect behavior uses a cache policy with caching disabled and the service answers Cache-Control: private, no-store, because CloudFront and browsers keep a 302 whenever settings and headers allow it; caching at the edge is turned on deliberately at 10x.',
         watch: 'CloudFront Requests and 5xxErrorRate, WAF BlockedRequests.',
       },
       {
@@ -884,7 +937,7 @@ export const urlShortener: Design = {
       {
         part: 'Shorten service',
         service: 'Amazon ECS on AWS Fargate, a few tasks',
-        why: 'About 400 creates a second; each task holds one leased range.',
+        why: 'About 400 creates a second; each task holds one leased range. A small second DynamoDB table with a TTL holds the per-caller rate counters and the idempotency records.',
         watch: 'Create latency and errors, and leased IDs against links stored.',
       },
       {
@@ -896,8 +949,8 @@ export const urlShortener: Design = {
       {
         part: 'Link store',
         service:
-          'Amazon DynamoDB, partition key code, a secondary index by owner, no TTL on the table',
-        why: 'One access pattern, lookup by code; conditional puts for uniqueness; expired and deleted items stay as tombstones, so their codes keep answering 410 and can never be registered again.',
+          'Amazon DynamoDB in on-demand capacity mode, partition key code, a keys-only secondary index by owner, no TTL on the table',
+        why: 'One access pattern, lookup by code; conditional puts for uniqueness; expired and deleted items stay as tombstones, so their codes keep answering 410 and can never be registered again. On-demand mode bills per request and needs no capacity plan for the 5K reads a second of misses; it does not absorb a cold cache, which is what the read cap is for.',
         watch:
           'ReadThrottleEvents, SuccessfulRequestLatency, ConditionalCheckFailedRequests (alias races, or a reissued range).',
       },
@@ -913,22 +966,22 @@ export const urlShortener: Design = {
         part: 'Shared cache',
         service:
           'Amazon ElastiCache for Valkey, cluster mode, 4 shards of cache.r7g.large with one replica each',
-        why: 'About 30 GB of active codes fits in four nodes of about 10 GB usable each; NX writes and markers give the takedown its safety.',
+        why: 'At most about 30 GB of active codes fits in four nodes of about 10 GB usable each; NX writes and markers give the takedown its safety.',
         watch: 'CacheHitRate and CPUUtilization per node (a viral key), Evictions.',
       },
       {
         part: 'Click stream',
         service:
           'Amazon Kinesis Data Streams, 16 shards, 7-day retention, producer-side aggregation',
-        why: 'A durable, ordered log per shard that aggregators read at their own pace and replay after a crash.',
+        why: 'A durable, ordered log per shard that aggregators read at their own pace and replay after a crash. The redirect servers pack events into records themselves and call PutRecords through the SDK with one attempt per call, so a timed-out call is never sent twice.',
         watch:
           'GetRecords.IteratorAgeMilliseconds (aggregator lag), WriteProvisionedThroughputExceeded, and dropped events on the producers.',
       },
       {
         part: 'Aggregator and counts',
         service:
-          'Kinesis Client Library workers in polling mode on Amazon ECS writing to Amazon Aurora PostgreSQL',
-        why: 'Counts and the stream position commit in one transaction, conditional on the position the batch started from, which is what makes replays and overlapping workers harmless. The workers poll with GetRecords instead of the enhanced fan-out that current library versions set up by default, so GetRecords.IteratorAgeMilliseconds reports their lag.',
+          'Kinesis Client Library workers in polling mode on Amazon ECS writing to Amazon Aurora PostgreSQL, one memory-optimized writer with a replica in another zone',
+        why: 'Counts and the stream position commit in one transaction, conditional on the position the batch started from, which is what makes replays and overlapping workers harmless. The writer is sized for about 20K row upserts a second, arriving as 16 transactions of about 6,000 rows every 5 seconds, each sorted by code. The counts table is partitioned by a hash of the code. The workers poll with GetRecords instead of the enhanced fan-out that current library versions set up by default, so GetRecords.IteratorAgeMilliseconds reports their lag.',
         watch: 'Aurora CommitLatency and the counts lag behind the stream, per shard.',
       },
       {
@@ -942,13 +995,17 @@ export const urlShortener: Design = {
       {
         part: 'Observability and cost',
         service: 'Amazon CloudWatch dashboards and alarms, AWS Cost Explorer',
-        why: 'One dashboard with the SLOs. The bill is mostly DynamoDB storage, billed on the logical size of about 32 TB after five years, and the read path; the cache is what keeps the second small.',
-        watch: 'The SLO dashboard, and DynamoDB storage and read cost as separate lines.',
+        why: 'One dashboard with the SLOs. On pay-as-you-go pricing the largest line is the edge: CloudFront and AWS WAF each charge for every request they see, about 100 billion clicks a month, and nothing in the cache tier changes that count. DynamoDB storage comes well behind: it is billed on the logical size, about 32 TB after five years, and grows with links created, a hundred times fewer than clicks. DynamoDB reads are smaller again, because the cache leaves them about 5% of clicks. The first lever on the bill is therefore the price per request, through a committed or negotiated rate.',
+        watch:
+          'The SLO dashboard, and CloudFront requests, WAF requests, DynamoDB storage and DynamoDB reads as separate cost lines.',
       },
     ],
     limits: [
-      'One DynamoDB partition serves about 3,000 reads a second, so a viral code at 100K a second can only be served by the cache, never by adding table capacity.',
+      'One DynamoDB partition serves about 3,000 read units a second, which is 3,000 strongly consistent reads of a link, so a viral code at 100K a second can only be served by the cache, never by adding table capacity.',
       'A strongly consistent DynamoDB read costs twice an eventually consistent one; it is used only on cache misses, about 5K a second.',
+      'A new DynamoDB on-demand table sustains up to 12,000 reads a second. After that a table takes up to double its previous peak at once, and a larger jump made within 30 minutes can be throttled, so a cold cache at 100K reads a second is throttled on a table that has been serving 5K.',
+      'CloudFront caches 3xx responses according to the cache policy and the response headers, so a 302 is uncached only if the behavior or the header says so.',
+      'AWS SDKs retry timeouts and 5xx responses by default, three attempts in all. A PutRecords call that timed out may have been written, so the click producer sets one attempt.',
       'DynamoDB TTL removes the whole item, typically within a few days of its expiry, and a removed item cannot be told from a code that never existed. The links table therefore has no TTL: expiry is checked on every read and the item stays as a tombstone.',
       'A Kinesis shard accepts 1 MB or 1,000 records a second; 100K events a second over 16 shards is about 6,000 events per shard, so events are packed many to a record.',
       'Kinesis keeps data 24 hours by default; retention is raised to 7 days so an aggregator outage of days loses nothing.',
@@ -961,13 +1018,14 @@ export const urlShortener: Design = {
       objective: 'Redirect latency',
       target: '95% of redirects under 10 ms and 99% under 50 ms at the service, over 28 days',
       measure:
-        'ALB TargetResponseTime on the redirect target group, which the load balancer publishes; the service’s own timings split it into local hits, cache hits and misses.',
+        'ALB TargetResponseTime on the redirect target group, which the load balancer publishes; the service’s own timings split it into local hits, cache hits and misses. With about 95% of redirects answered from a cache in a millisecond or two, the p95 falls where hits end and misses begin, so the target assumes that a miss, one consistent GetItem and a cache fill, also finishes inside 10 ms.',
     },
     {
       objective: 'Redirect availability',
-      target: '99.99% of redirects for existing links answered 302, over 28 days',
+      target:
+        '99.99% of redirect requests answered without a server error (a 302, a 404 or a 410), over 28 days',
       measure:
-        '(HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount on the redirect load balancer. Target counts alone leave out the 502, 503 and 504 the load balancer generates when tasks are down or hung. The load-balancer count has no target group dimension, which is why redirects have a load balancer to themselves. RequestCount counts only requests for which a target was chosen, so a period with no ratio counts as failed.',
+        '(HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / RequestCount on the redirect load balancer. Target counts alone leave out the 502, 503 and 504 the load balancer generates when tasks are down or hung. The load-balancer count has no target group dimension, which is why redirects have a load balancer to themselves. RequestCount counts only requests for which a target was chosen, so a period with no ratio counts as failed. In one region this is a target with little margin: 0.01% of 28 days is about four minutes, and both the cache and the store sit on the path. Serving redirects from several regions at 10x is what makes it comfortable.',
     },
     {
       objective: 'Link creation',
@@ -1048,11 +1106,11 @@ export const urlShortener: Design = {
     atScale: [
       'At 10x (about a million redirects per second at peak), one region is no longer close enough to users or large enough to be the only copy. The link store replicates to several regions and redirects are served locally; creates stay in one home region, or each region leases its own disjoint ranges from the allocator.',
       'At 10x, hot codes are worth caching at the edge for a few seconds. That gives up counting in one place: clicks served at the edge are counted from edge logs and merged in the aggregator.',
-      'At 100x, the click pipeline is the dominant cost at hundreds of billions of events per day. Redirect servers pre-aggregate counts per code in memory and emit totals every second, and raw events are sampled for anything beyond counts.',
+      'At 100x, the click pipeline is the part that grows hardest, at hundreds of billions of events per day. Redirect servers pre-aggregate counts per code in memory and emit totals every second, and raw events are sampled for anything beyond counts.',
       'At 100x, most stored links are cold. Links not clicked for months move to cheaper storage behind the same lookup, accepting a slower first redirect for them.',
     ],
     firstBottleneck:
-      'Reads on the link store, and specifically the one partition that holds a viral code, because adding nodes does not spread a single key. The cache removes it, and the pressure then moves to the single cache node that owns the hot key, which the local caches remove. After that the next limit is the click pipeline, since it is the only write that grows with the click rate.',
+      'Reads on the link store, and specifically the one partition that holds a viral code, because adding nodes does not spread a single key. The cache removes it, and the pressure then moves to the single cache node that owns the hot key, which the local caches remove. After that the next limit is the counts writer at the end of the click pipeline, since counting is the only write that grows with the click rate and every count row passes through one database writer.',
     avoided: [
       'Deduplicating by long URL. It needs a second index and a read before every write, and links with different owners and expiries are different links anyway. Worth adding only if storage cost or abuse by repeated shortening becomes a real problem.',
       'Random unguessable codes. They turn every insert into a possible retry and are unnecessary for public links. Worth adding as a separate, longer token format when private links become a feature.',
