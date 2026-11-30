@@ -6,7 +6,7 @@ export const codeJudge: Design = {
   summary:
     'Run code written by strangers against hidden tests and return a verdict in seconds: put every submission on a queue before storing it, claim each run with a lease and an attempt number, execute it in a single-use microVM with no network device and hard limits on a dedicated core, commit the verdict and the contestant’s standing in one conditional transaction, and rank a hundred thousand contestants from the standings table’s stream.',
   difficulty: 'Hard',
-  minutes: 15,
+  minutes: 16,
   requirements: {
     functional: [
       'Browse problems and read a statement with a code stub per language. Contest problems stay hidden until the contest starts.',
@@ -21,7 +21,8 @@ export const codeJudge: Design = {
       'Judging starts quickly: 99% of accepted submissions start their first run within 5 seconds of acceptance, over 28 days. A typical verdict arrives within about 5 seconds.',
       'Every accepted submission ends with a verdict or a system error, and at most 0.05% end in a system error, over 28 days. It may run more than once; its verdict is applied to the standings once, keyed by submission id.',
       'Fair timing: CPU time on a dedicated core, so the same code gets about the same time on every run.',
-      'Live standings: 99% of standing changes are on the leaderboard within 10 seconds, over 28 days. No user can submit more than once every 10 seconds in a contest, or in practice.',
+      'Live standings: 99% of standing changes are on the leaderboard within 10 seconds, over 28 days.',
+      'Fairness between users: no user can submit more than once every 10 seconds, in a contest or in practice.',
       'Submit and status API: 99.9% of requests answered within 500 ms and without a 5xx, over 28 days.',
       'Losing one of three Availability Zones at the contest peak keeps judging running with enough slots for the peak, at 95% busy.',
     ],
@@ -72,6 +73,18 @@ export const codeJudge: Design = {
   api: [
     {
       method: 'GET',
+      path: '/problems?page={n}',
+      description:
+        'A page of practice problems: titles, difficulty and limits. Problems of a contest that has not started are left out.',
+    },
+    {
+      method: 'POST',
+      path: '/contests/{id}/registrations',
+      description:
+        'Registers the caller for the contest, once per user: repeating it changes nothing. The registration count sizes the scheduled fleet.',
+    },
+    {
+      method: 'GET',
       path: '/contests/{id}/problems/{p}',
       description:
         'Statement, limits and stubs. Before the start it answers 404 with no-store; after it, the statement with a 60-second cache lifetime that the edge honours.',
@@ -86,7 +99,7 @@ export const codeJudge: Design = {
       method: 'GET',
       path: '/submissions/{id}',
       description:
-        'Status and verdict. Clients poll it 1 second after submitting and then every second until a verdict exists.',
+        'Status and verdict and, while there is no verdict, the seconds to wait before the next poll. Clients poll 1 second after submitting, every second for the first 5 polls and then every 10 seconds, so a backlog costs one poll per waiting submission every 10 seconds, not every second.',
     },
     {
       method: 'GET',
@@ -117,7 +130,7 @@ export const codeJudge: Design = {
   highLevel: {
     label: 'Judge every submission in a fresh sandbox and apply each verdict to the standings once',
     intro:
-      'Follow a contest from its start, through a submission that is queued, claimed, run in a single-use microVM and judged, to the leaderboard. The design grows a piece at a time: the edge, a submit path that queues before it stores, a fixed fleet swamped by the start, scaling on the calendar, a claim with a lease and an attempt number, single-use VMs, hard limits, a verdict committed with the standing, a host that dies mid-run, the live board and a lost zone. From the second stage on, the numbers above the diagram are submissions a second, the p95 from submission to verdict and the share that end in a system error. Numbers are illustrative. Press play, or step through the stages.',
+      'Follow a contest from its start, through a submission that is queued, claimed, run in a single-use microVM and judged, to the leaderboard. The design grows a piece at a time: the edge, a submit path that queues before it stores, a fixed fleet swamped by the start, scaling on the calendar, a claim with a lease and an attempt number, single-use VMs, hard limits, a verdict committed with the standing, a host that dies mid-run, the live board and a lost zone. From the third stage on, the numbers above the diagram are submissions a second, the p95 from submission to verdict and the share that end in a system error. Numbers are illustrative. Press play, or step through the stages.',
     lanes: { top: 'Statements and capacity', bottom: 'Dead letters and standings' },
     nodes: [
       { id: 'user', title: 'Contestants', detail: 'Browser', column: 0, row: 'middle' },
@@ -270,7 +283,7 @@ export const codeJudge: Design = {
         narration:
           'In this first version a fixed fleet of 6 runner hosts with 528 slots judges everything, about 264 runs a second. Within minutes of the start, 1,000 submissions arrive every second; practice is assumed idle at the start for this arithmetic. The queue grows by more than 700 a second, about 88,000 messages after two minutes, and a verdict that took 4 seconds now takes about 5 minutes. Impatient contestants submit again as soon as the gate lets them.',
         tradeoff:
-          'The queue does its job: no accepted submission is dropped and the API stays fast. But a queue only turns overload into waiting, and in a timed contest a verdict five minutes late is a failure too. Sizing the fleet for the peak all day would leave it idle almost all the time, so capacity has to follow the contest calendar.',
+          'The queue does its job: no accepted submission is dropped, and the API stays fast only because polls back off after the fifth: 88,000 waiting submissions polled every 10 seconds are about 8,800 reads a second, not 88,000. But a queue only turns overload into waiting, and in a timed contest a verdict five minutes late is a failure too. Sizing the fleet for the peak all day would leave it idle almost all the time, so capacity has to follow the contest calendar.',
         nodes: ['user', 'api', 'queue', 'runners'],
         travel: [
           ['api', 'queue', 'job'],
@@ -285,15 +298,15 @@ export const codeJudge: Design = {
           alerts: ['p95Latency'],
           custom: [{ label: 'Slots busy', value: '528 / 528', alert: true }],
         },
-        load: { api: 30, queue: 95, runners: 100 },
+        load: { api: 69, queue: 95, runners: 100 },
         traffic: [{ edge: ['api', 'queue'], kind: 'heavy' }],
       },
       {
         title: 'Scale on the calendar, then on load',
         narration:
-          'An autoscaler joins the design. 45 minutes before each start, a scheduled action sets the fleet to 75 hosts per 100,000 registered contestants, 6,600 slots, and holds that as the minimum until an hour after the end. On top, target tracking adds hosts when the busy share of slots passes 70%. Each host runs 88 slots: 80 take contest work first, 8 take practice first, and an idle slot of either kind takes the other queue’s work. The start burst now uses about a third of the slots.',
+          'An autoscaler joins the design. 45 minutes before each start, a scheduled action sets the fleet to 75 hosts per 100,000 registered contestants, 6,600 slots, and holds that as the minimum until an hour after the end. On top, target tracking adds hosts when the busy share of slots passes 70%. Each host runs 88 slots: 80 take contest work first, 8 take practice first, and an idle slot of either kind takes the other queue’s work. The start burst, with practice at its own peak, now uses about a third of the slots.',
         tradeoff:
-          'Reacting to load alone means the first minutes of a contest queue while bare-metal hosts boot, which takes minutes. Scaling ahead costs paying for idle hosts for about an hour per contest. Reserving 8 slots per host for practice, 600 in all, means a contest can never starve practice users, at the cost of keeping those slots on practice when contest messages wait, unless practice is empty.',
+          'Reacting to load alone means the first minutes of a contest queue while bare-metal hosts boot, which takes minutes. Scaling ahead costs paying for 75 mostly idle hosts for about an hour and three quarters around each contest: 45 minutes before the start and an hour after the end. Reserving 8 slots per host for practice, 600 in all, means a contest can never starve practice users, at the cost of keeping those slots on practice when contest messages wait, unless practice is empty.',
         nodes: ['queue', 'scaler', 'runners'],
         travel: [
           ['scaler', 'runners', 'scale'],
@@ -340,7 +353,7 @@ export const codeJudge: Design = {
       {
         title: 'A fresh microVM for every run',
         narration:
-          'Each host keeps about 88 microVMs restored from a snapshot of each language image, split by the recent language mix. The slot takes one for the submission’s language, pinned to the slot’s own physical core, copies in the code, and destroys the VM after this single run. A replacement is restored at once; a language with none waiting restores one on demand, a fraction of a second slower.',
+          'Each host keeps about 88 restored microVMs in all, each from the snapshot of a language image, split across the languages by the recent mix. The slot takes one for the submission’s language, pinned to the slot’s own physical core, copies in the code, and destroys the VM after this single run. A replacement is restored at once; a language with none waiting restores one on demand, a fraction of a second slower.',
         tradeoff:
           'Reusing a VM lets one submission leave files or processes behind for the next, and booting one per submission adds its boot to every verdict. A pool of single-use VMs gets a clean slate and a fast start, at the cost of memory held by VMs that are only waiting.',
         nodes: ['runners', 'pool', 'sandbox'],
@@ -361,7 +374,7 @@ export const codeJudge: Design = {
       {
         title: 'Run under hard limits',
         narration:
-          'The VM has no network device at all, a read-only root file system and a small scratch disk in its own memory. The code compiles within 30 seconds and runs as a non-root user under a syscall filter, at most 64 processes, the problem’s memory limit and a CPU limit per test, with all tests within a total wall budget of three times the reference solution’s total plus 15 seconds; setters keep that total under 20 seconds, so the budget is at most 75 seconds and compile plus tests stay inside the 110-second deadline, and a run that hits the budget is time limit exceeded. The host feeds one input at a time and stops reading output at 16 MB. A socket finds no network, a fork bomb hits the process cap inside its own core, and an output flood ends as output limit exceeded.',
+          'The VM has no network device at all, a read-only root file system and a small scratch disk in its own memory. The code compiles within 30 seconds and runs as a non-root user under a syscall filter, at most 64 processes, the problem’s memory limit and a CPU limit per test, with all tests within a total wall budget of three times the reference solution’s total plus 15 seconds; setters keep that total under 20 seconds, any checker’s time included, so the budget is at most 75 seconds and compile plus tests stay inside the 110-second deadline, and a run that hits the budget is time limit exceeded. The host feeds one input at a time and stops reading output at 16 MB. A socket finds no network, a fork bomb hits the process cap inside its own core, and an output flood ends as output limit exceeded.',
         tradeoff:
           'Every limit answers a specific attack: an infinite loop, a fork bomb, a memory flood, a giant output. Two layers, the guest’s limits and the VM boundary, mean one bug is not enough to reach the host. Pinning each VM to a dedicated core and measuring CPU time instead of wall time makes runtimes fair, and costs fewer runs per host than sharing cores would allow.',
         nodes: ['runners', 'sandbox'],
@@ -372,7 +385,7 @@ export const codeJudge: Design = {
           requestsPerSecond: '2,000',
           p95Latency: '5 s',
           errorRate: '0.01%',
-          custom: [{ label: 'Escapes reaching host', value: '0' }],
+          custom: [{ label: 'Network devices per VM', value: '0' }],
         },
         load: { runners: 64, sandbox: 64 },
       },
@@ -386,7 +399,7 @@ export const codeJudge: Design = {
         travel: [
           ['runners', 'db'],
           ['edge', 'api', 'HTTPS'],
-          ['api', 'db', 'put'],
+          ['api', 'db', 'get'],
         ],
         short: 'Verdict',
         metrics: {
@@ -401,7 +414,7 @@ export const codeJudge: Design = {
       {
         title: 'A runner host dies mid-run',
         narration:
-          'A host fails with 56 runs in progress. Their messages stay invisible until the 120-second visibility timeout ends, the same moment their leases run out. Other hosts receive them and claim attempt 2. If the first host had only stalled and writes later, its verdict fails on the attempt check. A third lost attempt ends in a system error, written by whichever runner next finds the row still running at attempt 3 with its lease gone. A message that cannot make progress through 30 receives moves to a dead-letter queue, whose handler writes a system error.',
+          'A host fails with 56 runs in progress. Their messages stay invisible until the 120-second visibility timeout ends, just before their leases run out, since the timeout starts at the receive and the lease at the claim. Other hosts receive them and claim attempt 2; a claim that arrives early puts the message back until the lease ends. If the first host had only stalled and writes later, its verdict fails on the attempt check. A third lost attempt ends in a system error, written by whichever runner next finds the row still running at attempt 3 with its lease gone. A message that cannot make progress through 30 receives moves to a dead-letter queue, whose handler writes a system error.',
         tradeoff:
           'Retrying forever would let one submission that kills its host take down host after host; three attempts bound that to three hosts and about six minutes. A system error asks the contestant to submit again and costs no penalty. The 30 receives are a backstop for failures before any claim, such as an unreachable table, so an outage of a few minutes slows submissions down but does not fail them.',
         nodes: ['queue', 'runners', 'db', 'dlq'],
@@ -539,8 +552,8 @@ export const codeJudge: Design = {
         {
           from: 'app',
           to: 'api',
-          label: 'GET /submissions/s91 every second',
-          note: 'An eventually consistent read of a small item, so it can lag a moment behind the verdict; the next poll sees it. Polling stops at the verdict, about 4 polls a submission.',
+          label: 'GET /submissions/s91 every second, every 10 s after the fifth poll',
+          note: 'An eventually consistent read of a small item, so it can lag a moment behind the verdict; the next poll sees it. Polling stops at the verdict, about 4 polls a submission while verdicts take about 4 seconds. Each answer without a verdict carries the wait before the next poll, so a backlog is polled once per waiting submission every 10 seconds.',
         },
         {
           from: 'api',
@@ -645,8 +658,8 @@ export const codeJudge: Design = {
         {
           from: 'queue',
           to: 'h40',
-          label: 'the message is visible again at 12:50:20',
-          note: 'Its 120-second visibility ran out at the same moment as the lease. Had it come back a second early, h40’s claim would find a live lease and put the message back until it ended.',
+          label: 'the message is visible again at 12:50:19',
+          note: 'Its 120-second visibility started at the receive, a second before the claim, so it runs out a second before the lease. h40’s first claim finds a live lease and puts the message back until it ends.',
         },
         {
           from: 'h40',
@@ -678,7 +691,7 @@ export const codeJudge: Design = {
           from: 'dlq',
           to: 'subs',
           label: 'SET system error IF gen = :g AND (queued OR (running AND leaseUntil < now))',
-          note: 'The handler gives the submission a final state, never over a verdict: a judged row fails the condition too. For a rejudge (gen 1 or more) the final state is the previous verdict and bundle version restored, flagged rejudgeFailedFor = the target bundle version and counted in RejudgeFailures only, not SystemErrors, so the standing, which still holds that verdict, stays right. A live lease fails the condition and the handler tries again a few minutes later; a row already judged or in system error at the same gen is final, so the handler just deletes the message; a missing row gets the expired mark, and an expired row is final too, so the handler deletes the message. A row on a newer gen means the message is stale and is simply deleted; a row on an older gen means the driver died before its reset, so the handler sets abandonedGen IF gen < :g AND abandonedGen < :g and deletes the message. SystemErrors goes up by 1 only for a gen-0 submission.',
+          note: 'The handler gives the submission a final state, never over a verdict: a judged row fails the condition too. When the write passes, a gen-0 submission becomes a system error and SystemErrors goes up by 1; a rejudge (gen 1 or more) gets its previous verdict and bundle version back, flagged rejudgeFailedFor = the target bundle version and counted in RejudgeFailures only, and the standing still holds that verdict, so it stays right. When the write fails, the row says why. A live lease: the handler tries again a few minutes later. Already judged, in system error or expired at the same gen: final, so the message is deleted. No row: the handler writes the expired mark and deletes the message. A newer gen: the message is stale and is deleted. An older gen: the driver died before its reset, so the handler sets abandonedGen IF gen < :g AND abandonedGen < :g and deletes the message.',
         },
       ],
     },
@@ -782,8 +795,8 @@ export const codeJudge: Design = {
         {
           from: 'api',
           to: 'board',
-          label: 'ZREVRANGE {c7}:public 0 99 WITHSCORES',
-          note: 'During the freeze the public set holds scores from submissions made before it; Ana still sees her own verdicts.',
+          label: 'ZRANGE {c7}:public 0 99 REV WITHSCORES',
+          note: 'The API gives equal scores on the page the same rank. During the freeze the public set holds scores from submissions made before it; Ana still sees her own verdicts.',
         },
         {
           from: 'api',
@@ -831,8 +844,8 @@ export const codeJudge: Design = {
         {
           from: 'driver',
           to: 'queue',
-          label: 'SendMessage {s91, gen 1, bundle v4}',
-          note: 'Into the contest queue at 200 a second while the contest is live, so live submissions keep their slots, paused in the last 10 minutes and while a zone is lost; into the rejudge queue at 1,000 a second afterwards, which only idle slots take.',
+          label: 'SendMessage {s91, gen 1, bundle v4, code}',
+          note: 'The index holds keys only, so the driver first reads each row, to skip those not judged or already on v4, and its code item, which the message carries: two cheap reads per submission. Into the contest queue at 200 a second while the contest is live, so live submissions keep their slots, paused in the last 10 minutes and while a zone is lost; into the rejudge queue at 1,000 a second afterwards, which only idle slots take.',
         },
         {
           from: 'driver',
@@ -922,7 +935,7 @@ export const codeJudge: Design = {
         {
           name: 'A managed function or container task per submission',
           pros: 'No hosts to run; the provider’s own microVMs isolate each one.',
-          cons: 'An execution environment that can be reused between calls, no dedicated core for fair timing, and a network interface the task always has.',
+          cons: 'A function reuses its execution environment between calls, a task takes tens of seconds to start, neither gives a dedicated core for fair timing, and both always have a network interface.',
         },
         {
           name: 'MicroVMs on bare-metal hosts',
@@ -931,7 +944,7 @@ export const codeJudge: Design = {
         },
       ],
       choice:
-        'Firecracker microVMs on c7i.metal-48xl hosts, one VM per run, with container-style limits inside: no network device, a read-only root, a non-root user, a syscall filter, at most 64 processes, memory and CPU caps and a 16 MB output cap read by the host. Each VMM is started by the jailer, which sets up its chroot, namespaces and cgroup and drops privileges to its own user, and Firecracker installs its own seccomp filters per thread; its vCPU thread is pinned to the slot’s core and its other threads run on the 8 host cores. Input and output pass over a vsock device, not a network. Runner subnets have no internet route: only VPC endpoints for S3, SQS, DynamoDB, CloudWatch, CloudWatch Logs, Auto Scaling (for the lifecycle hooks) and the GuardDuty agent, so even a full escape lands on a host that can reach nothing else. Hosts are replaced at least every 2 days by a maximum instance lifetime, outside contest windows, and a breach signal quarantines the host.',
+        'Firecracker microVMs on c7i.metal-48xl hosts, one VM per run, with container-style limits inside: no network device, a read-only root, a non-root user, a syscall filter, at most 64 processes, memory and CPU caps and a 16 MB output cap read by the host. Each VMM is started by the jailer, which sets up its chroot, namespaces and cgroup and drops privileges to its own user, and Firecracker installs its own seccomp filters per thread; its vCPU thread is pinned to the slot’s core and its other threads run on the 8 host cores. Input and output pass over a vsock device, not a network. Every VM of a language is restored from the same snapshot, so they all start from the same guest random state, which Firecracker’s documentation warns about for clones; that is accepted here because the guest holds no secret and opens no connection. Runner subnets have no internet route: only VPC endpoints for S3, SQS, DynamoDB, CloudWatch, CloudWatch Logs, Auto Scaling (for the lifecycle hooks) and the GuardDuty agent, so even a full escape lands on a host that can reach nothing else. Hosts are replaced at least every 2 days by a maximum instance lifetime, outside contest windows, since protected hosts wait for the window to end, and a breach signal quarantines the host.',
     },
     {
       question: 'How are timings fair and repeatable?',
@@ -953,7 +966,7 @@ export const codeJudge: Design = {
         },
       ],
       choice:
-        'CPU time of the VM’s vCPU thread alone, read by the host from that thread’s own statistics in /proc, not from the whole VMM’s cgroup, on one physical core per slot whose sibling hardware thread no other submission uses. Wall time is only a backstop at three times the CPU limit plus a second, which ends runs that sleep or block. All hosts are one instance type, and setters calibrate limits as two to three times the reference solution on it, which the total wall budget of three times the reference total plus 15 seconds covers in the normal case; a problem whose per-test limits add up to more than the budget is flagged at setup, and a solution near every limit can still hit the budget and get time limit exceeded. A test whose CPU time lands less than 10% over the limit runs once more in the same VM, and is a time limit only if both runs exceed it, which absorbs most noise from shared caches.',
+        'CPU time of the VM’s vCPU thread alone, read by the host from that thread’s own statistics in /proc, not from the whole VMM’s cgroup, on one physical core per slot whose sibling hardware thread no other submission uses. Wall time is only a backstop at three times the CPU limit plus a second, which ends runs that sleep or block. All hosts are one instance type, and setters calibrate limits as two to three times the reference solution on it, which the total wall budget of three times the reference total plus 15 seconds covers in the normal case; a problem whose per-test limits add up to more than the budget is flagged at setup, and a solution near every limit can still hit the budget and get time limit exceeded. A test whose CPU time lands less than 10% over the limit runs once more in the same VM, and is a time limit only if both runs exceed it, which absorbs most noise from shared caches. CPU frequency also moves with how many cores are busy, so runner hosts fix it where the instance type allows, a setting to confirm on the chosen type, and the margin of two to three times in the limits covers the rest.',
     },
     {
       question: 'How does each submission get one verdict when runs can repeat?',
@@ -997,7 +1010,7 @@ export const codeJudge: Design = {
         },
       ],
       choice:
-        'Bundles are S3 objects keyed by problem and version, encrypted with SSE-KMS and an S3 Bucket Key, readable only by the runner role and only through the VPC endpoint. Hosts fetch the bundles of live contests before the start and others on first use, onto an encrypted disk. The VM sees one input at a time and never an expected output; exact answers are compared on the host, and a setter’s checker for many-answer problems runs in its own microVM with the expected output and never the submitted code, on the same slot’s core and inside that slot’s 110-second deadline. Only the verdict is reported, not which test failed, and the gate limits how fast anyone can probe the tests through verdicts.',
+        'Bundles are S3 objects keyed by problem and version, encrypted with SSE-KMS and an S3 Bucket Key, readable only by the runner role and only through the VPC endpoint. Hosts fetch the bundles of live contests before the start and others on first use, onto an encrypted disk. The VM sees one input at a time and never an expected output; exact answers are compared on the host, and a setter’s checker for many-answer problems runs in its own microVM with the expected output and never the submitted code, on the same slot’s core, with its time counted in the run’s wall budget and so inside that slot’s 110-second deadline. Only the verdict is reported, not which test failed, and the gate limits how fast anyone can probe the tests through verdicts.',
     },
     {
       question: 'How do we survive the surge at the start and end of a contest?',
@@ -1063,7 +1076,7 @@ export const codeJudge: Design = {
         },
       ],
       choice:
-        'A new gen. A driver task pages the byProblem index, sends a message with gen + 1 and the new bundle version, then resets the row to queued at that gen only if its gen is still the old one and that gen was not abandoned; a reset refused by an abandoned mark, which a runner that dropped the message after 60 seconds writes only IF gen and abandonedGen are both below the message’s gen, is tried again at the next gen. During a live contest it paces 200 a second into the contest queue; afterwards 1,000 a second into the rejudge queue, which only idle slots take. It skips any row whose status is not judged before sending anything, and repeats its pass until every judged submission has bundleVersion at or above the target or marked rejudgeFailedFor it and no row of the problem is still queued or running on an older bundle, which catches those that were queued or running during the first pass, and a live rejudge pauses in the last 10 minutes of a contest and while a zone is lost, so it never takes slots the peak needs. A rejudged submission that ends in a system error keeps its previous verdict with rejudgeFailedFor set to the target version, which later passes skip, so it is retried only by a new rejudge and the standing is unchanged. A driver that dies is simply started again and skips submissions with bundleVersion at or above the target.',
+        'A new gen. A driver task pages the byProblem index, sends a message with gen + 1 and the new bundle version, then resets the row to queued at that gen only if its gen is still the old one and that gen was not abandoned. A reset refused by an abandoned mark is tried again at the next gen. That mark is written by a runner that dropped the message after 60 seconds, only IF gen and abandonedGen are both below the message’s gen. During a live contest it paces 200 a second into the contest queue; afterwards 1,000 a second into the rejudge queue, which only idle slots take. It skips any row whose status is not judged before sending anything. It repeats its pass until every judged submission has bundleVersion at or above the target or is marked rejudgeFailedFor it, and no row of the problem is still queued or running on an older bundle. That catches the rows that were queued or running during the first pass. A live rejudge pauses in the last 10 minutes of a contest and while a zone is lost, so it never takes slots the peak needs. A rejudged submission that ends in a system error keeps its previous verdict with rejudgeFailedFor set to the target version, which later passes skip, so it is retried only by a new rejudge and the standing is unchanged. A driver that dies is simply started again and skips submissions with bundleVersion at or above the target.',
     },
     {
       question: 'How are language images and compilers managed?',
@@ -1160,7 +1173,7 @@ export const codeJudge: Design = {
     {
       scenario: 'A runner host dies or hangs with runs in progress.',
       impact:
-        'Those contestants wait for their verdicts: the runs come back only when the 120-second visibility timeout and lease end. About 56 runs for one host at the peak.',
+        'Those contestants wait for their verdicts: the runs come back only when the 120-second lease ends, a moment after the visibility timeout. About 56 runs for one host at the peak.',
       detection:
         'EC2 status checks and GroupInServiceInstances; Judging late does not move, because these runs started on time.',
       recovery:
@@ -1181,7 +1194,7 @@ export const codeJudge: Design = {
         'The contestant gets no 202. The gate already moved, so a browser retry with the same key within 10 seconds gets 429 and tries again after Retry-After; then the API finds nothing stored, sends again and stores the submission, and the first message becomes a duplicate.',
       detection: 'OrphanMessages from the runners; nothing user-facing.',
       recovery:
-        'A runner that finds no row puts the message back for 5 seconds at a time, about 13 receives of the 30 allowed, and 60 seconds after acceptance puts an expired mark on the id and deletes the message. A stalled API whose write arrives later fails on that mark and answers 409.',
+        'A runner that finds no row puts the message back for 5 seconds at a time, about 13 receives of the 30 allowed, and 60 seconds after acceptance puts an expired mark on the id and deletes the message. A stalled API whose write arrives later fails on that mark and answers 409. Its code item, written just before, stays behind without a row: at most 64 KB that nothing reads, accepted as garbage because these are rare.',
     },
     {
       scenario: 'A submission kills the runner agent or its host every time it runs.',
@@ -1202,7 +1215,8 @@ export const codeJudge: Design = {
     },
     {
       scenario: 'Turnout beats the registrations, or bare-metal capacity is short at the start.',
-      impact: 'The queue grows and verdicts are late; nothing is dropped.',
+      impact:
+        'The queue grows and verdicts are late; nothing is dropped. Status polls grow with the backlog, but only by one per waiting submission every 10 seconds, because polls back off after the fifth.',
       detection:
         'Runner capacity short before the start; Run queue backlog and Judging late after it.',
       recovery:
@@ -1216,7 +1230,7 @@ export const codeJudge: Design = {
       detection:
         'The image pipeline judges every problem’s reference solutions before release, which catches most; a jump in compile errors for one language in the runner metrics catches the rest.',
       recovery:
-        'Roll the language back to its previous digest and rejudge the affected submissions. Compile errors cost no penalty, so standings recover with the rejudge.',
+        'Roll the language back to its previous digest. A rejudge is keyed by bundle version, so each affected problem’s bundle is published again unchanged as a new version and the problem is rejudged, every language included. Compile errors cost no penalty, so standings recover with the rejudge.',
     },
     {
       scenario: 'A setter publishes a wrong expected output.',
@@ -1264,8 +1278,8 @@ export const codeJudge: Design = {
       'Contests of up to 100,000 contestants over 2 hours, about 10 submissions each; about 1,000 a second in the first minutes and peak minutes of 2,000 a second in the last 10, which average about 700 a second, about 420,000 submissions.',
       'Practice: about 2 million submissions a day, 100 a second at peak.',
       'Planning figures, to confirm with a load test: 2 seconds of slot time per run on average, compiling, tests, taking and destroying the VM; 400 requests a second per API task of 1 vCPU.',
-      'Code averages 4 KB and is at most 64 KB; a submission row is about 600 bytes and a standing about 2 KB.',
-      'Clients poll about 4 times per submission and read their own rank every 10 seconds during a contest.',
+      'Code averages 4 KB and is at most 64 KB; a submission row is about 600 bytes and a standing about 2 KB, for 10 submissions. The few contestants who submit at the gate’s limit, 720 times in 2 hours, reach about 50 KB, and each of their verdicts then costs about 100 write units.',
+      'Clients poll about 4 times per submission while verdicts take about 4 seconds, every second for the first 5 polls and every 10 seconds after that, and read their own rank every 10 seconds during a contest.',
       'A runner host is a c7i.metal-48xl: 192 vCPUs on 96 physical cores and 384 GiB. 88 cores hold one slot each; 8 run the host agent and the VMMs’ own threads.',
     ],
     estimates: [
@@ -1301,7 +1315,7 @@ export const codeJudge: Design = {
       },
       {
         label: 'Host memory',
-        value: 'about 220 of 384 GiB',
+        value: 'about 220 GB of 412 GB (384 GiB)',
         math: '88 running VMs × 1.25 GB (1 GB limit + 256 MB for the guest) = 110 GB, and 88 waiting VMs budgeted the same, 110 GB more.',
       },
       {
@@ -1312,17 +1326,17 @@ export const codeJudge: Design = {
       {
         label: 'API requests at the peak',
         value: 'about 20,000 a second; 90 tasks at 56%, 60 after a zone at 83%',
-        math: '2,000 submits + 8,000 polls (2,000 × 4) + 10,000 own-rank reads (100,000 ÷ 10 s) ≈ 20,000. 20,000 ÷ 90 ≈ 222 per task of 400 → 56%; ÷ 60 ≈ 333 → 83%. Off-contest 6 tasks.',
+        math: '2,000 submits + 8,000 polls (2,000 × 4) + 10,000 own-rank reads (100,000 ÷ 10 s) ≈ 20,000. 20,000 ÷ 90 ≈ 222 per task of 400 → 56%; ÷ 60 ≈ 333 → 83%. Off-contest 6 tasks. With a backlog, polls are 5 per new submission plus one per waiting submission every 10 s: the 88,000 waiting of the fixed-fleet stage add about 8,800/s, and 1,000 submits + 5,000 + 8,800 + 10,000 ≈ 24,800, 69% of 90 tasks.',
       },
       {
         label: 'Submissions table writes',
         value: 'about 16,700 a second, warmed to 25,000',
-        math: 'Per contest submission: code 4 + row 1 + claim 1 + verdict in a transaction 2 = 8; × 2,000 = 16,000. Practice 100 × 7 (single-write verdict) = 700. 16,700 of 25,000 ≈ 67%, under the default 40,000 per table.',
+        math: 'Per contest submission: code 4 as a planning figure (a write unit per KB, rounded up per item, so the 64 KB maximum costs 64) + row 1 + claim 1 + verdict in a transaction 2 = 8; × 2,000 = 16,000. Practice 100 × 7 (single-write verdict) = 700. 16,700 of 25,000 ≈ 67%, under the default 40,000 per table.',
       },
       {
         label: 'Other writes',
         value: 'standings 8,000, byProblem 2,100, gates 2,100 plus refusals a second',
-        math: 'Standings: 2 KB × 2 (transaction) = 4 per verdict × 2,000 = 8,000, warmed to 12,000 (67%). byProblem: 1 write when a row is put, keys only, 2,100/s; the busiest problem at about half of a contest, over 4 shards, ≈ 250/s per shard. Gates: 1 per submission, 2,100/s, plus refused attempts, since a failed conditional write still costs a write unit: warmed to 12,000 a second for up to about 10,000 refusals a second, one per contestant every 10 s, with the firewall’s rate rule per address beyond that.',
+        math: 'Standings: 2 KB × 2 (transaction) = 4 per verdict × 2,000 = 8,000, warmed to 12,000 (67%). byProblem: 1 write when a row is put, keys only, 2,100/s; the busiest problem at about half of the peak rate, over 4 shards, ≈ 250/s per shard. Gates: 1 per submission, 2,100/s, plus refused attempts, since a failed conditional write still costs a write unit: about 10,000 refusals a second, one per contestant every 10 s, is 12,100 in all, so the table is warmed to 18,000 (67%), with the firewall’s rate rule per address beyond that.',
       },
       {
         label: 'Reads',
@@ -1342,7 +1356,7 @@ export const codeJudge: Design = {
       {
         label: 'Rejudge of a busy problem',
         value: '300,000 submissions in about 5 minutes after the contest; paused at the live peak',
-        math: '300,000 ÷ 1,000/s = 300 s; 1,000/s × 2 s = 2,000 slots busy. During a live contest, 200/s takes 25 minutes and 400 slots, which is why it pauses in the last 10 minutes and after a zone loss: 4,200 + 400 would pass the 4,400 slots left.',
+        math: '300,000 is about 30% of a contest’s submissions on its busiest problem. 300,000 ÷ 1,000/s = 300 s; 1,000/s × 2 s = 2,000 slots busy, which the contest fleet has idle while it is held for the hour after the end. Later, on the floor of 6 hosts, about 330 idle slots judge about 165 a second and the same rejudge takes about 30 minutes. During a live contest, 200/s takes 25 minutes and 400 slots, which is why it pauses in the last 10 minutes and after a zone loss: 4,200 + 400 would pass the 4,400 slots left.',
       },
       {
         label: 'Storage',
@@ -1358,7 +1372,7 @@ export const codeJudge: Design = {
     implications: [
       'Runs are the load: 4,200 busy cores at the peak against 20,000 cheap API requests a second. A choice that saves slot time is worth more than one that saves a server, which is why the design accepts a dedicated core per run only for fair timing and does not share cores.',
       'The fleet follows the calendar. Bare metal boots in minutes and capacity can be short, so contests are scaled 45 minutes ahead and an alarm checks the hosts are in service 30 minutes before the start.',
-      'The fleet holds 75 hosts where 51 would carry the peak, so a zone can go at the worst moment. Hosts are not replaced during a contest window: hosts in service carry scale-in protection from the scheduled action to the end of the window, which the maximum instance lifetime honours, and between contests an instance refresh replaces them with a launch hook that holds each host out until its VMs and bundles are ready, and a termination hook drains its runs, at most 110 seconds.',
+      'The fleet holds 75 hosts where 51 would carry the peak, so a zone can go at the worst moment. Hosts are not replaced during a contest window: hosts in service carry scale-in protection from the scheduled action to the end of the window, which the maximum instance lifetime honours. Between contests the maximum instance lifetime replaces hosts older than 2 days, and an instance refresh is used only to roll out a new host image. Either way a launch hook holds each new host out until its VMs and bundles are ready, and a termination hook drains its runs, at most 110 seconds.',
       'The API runs 90 tasks where 50 would do, so a zone can go; deploys start new tasks before stopping old ones, minimum healthy 100% and maximum 200%.',
       'Code is half of the submissions table’s writes. It stays there for now; at 10x it moves to S3.',
       'Rank reads dominate the board, and one shard holds a whole contest, so the board needs no sharding at this size.',
@@ -1388,7 +1402,7 @@ export const codeJudge: Design = {
       {
         part: 'Judge tables',
         service:
-          'Amazon DynamoDB, on-demand: submissions (rows and code items; a byProblem global secondary index on contest or practice, problem and shard by acceptance time, keys only; warmed to 25,000 writes a second), standings (a stream with new images, warmed to 12,000), gates (time to live on nextAllowedAt, warmed to 12,000 writes a second because refused conditional writes are charged too), contests and problems',
+          'Amazon DynamoDB, on-demand: submissions (rows and code items; a byProblem global secondary index on contest or practice, problem and shard by acceptance time, keys only; warmed to 25,000 writes a second), standings (a stream with new images, warmed to 12,000), gates (time to live on nextAllowedAt, warmed to 18,000 writes a second because refused conditional writes are charged too), contests and problems',
         why: 'Conditional writes are the gate, the claim, the expired mark and the verdict; one transaction commits a verdict with its standing; the standings stream carries every change to the board in order per contestant, so nothing has to publish it.',
         watch:
           'ThrottledRequests, ReadThrottleEvents, WriteThrottleEvents, WriteKeyRangeThroughputThrottleEvents, ConsumedWriteCapacityUnits, ConditionalCheckFailedRequests, TransactionConflict and SuccessfulRequestLatency.',
@@ -1405,7 +1419,7 @@ export const codeJudge: Design = {
         part: 'Runners',
         service:
           'Amazon EC2 Auto Scaling group of c7i.metal-48xl across three zones, floor 6, scheduled actions per contest and target tracking at 70% SlotsBusyPct; launch and termination lifecycle hooks; maximum instance lifetime 2 days with an instance maintenance policy that launches before it terminates, and scale-in protection on hosts during contest windows; group metrics enabled; private subnets with no internet route and VPC endpoints for S3, SQS, DynamoDB, CloudWatch, CloudWatch Logs, Auto Scaling and the GuardDuty agent',
-        why: 'Bare metal lets the host run Firecracker microVMs under KVM, one per run, pinned to a physical core. The launch hook holds a host out until its VMs are restored and its contest bundles are on disk; the termination hook lets it finish its runs.',
+        why: 'Bare metal runs Firecracker under KVM with no nested hypervisor, one microVM per run, pinned to a physical core. The launch hook holds a host out until its VMs are restored and its contest bundles are on disk; the termination hook lets it finish its runs.',
         watch:
           'GroupDesiredCapacity, GroupInServiceInstances and GroupPendingInstances; EC2 StatusCheckFailed. Custom: SlotsBusyPct, Started, StartedOnTime, SystemErrors, StandingChanges, RunDeadlineKills, OutputLimitKills, OrphanMessages, RejudgeFailures and VmmSeccompKills.',
       },
@@ -1474,7 +1488,7 @@ export const codeJudge: Design = {
       'A throttled global secondary index throttles writes to its base table. The byProblem index is keys only and keyed on attributes that never change, so it is written once per submission.',
       'DynamoDB Streams keeps records 24 hours, in order per item, and no more than two processes should read a shard at once; the board writer is the only reader. A Streams event source mapping retries a failed batch until its records expire by default.',
       'Alarms on AWS/DynamoDB metrics ignore missing data by default, and throttle metrics have points only in minutes with a throttle, so those alarms read FILL(metric, 0) through metric math.',
-      'Firecracker needs KVM, so runners use .metal instances; its specification gives under 125 ms from start to the guest’s init and under 5 MiB of VMM memory for a 1 vCPU, 128 MiB guest. A restored snapshot maps its memory file and loads pages on demand, so the 1.25 GB budgeted per waiting VM is an upper bound. Its vsock device connects guest sockets to a Unix socket on the host.',
+      'Firecracker needs KVM. EC2 also offers nested virtualization on some virtual instance families, but runners use .metal instances so that no second hypervisor sits under the guest and each slot owns a physical core, which fair timing needs. Its specification gives under 125 ms from start to the guest’s init and under 5 MiB of VMM memory for a 1 vCPU, 128 MiB guest. A restored snapshot maps its memory file and loads pages on demand, so the 1.25 GB budgeted per waiting VM is an upper bound. Its vsock device connects guest sockets to a Unix socket on the host.',
       'Hosts with no internet route reach Auto Scaling, CloudWatch Logs and the other services through interface or gateway VPC endpoints. Auto Scaling group metrics must be enabled and are reported every minute. A lifecycle hook waits one hour by default; a termination hook that times out lets the instance terminate. A maximum instance lifetime is at least one day, and it does not terminate an instance with scale-in protection.',
       'MemoryDB nodes with 2 vCPUs or fewer are watched with CPUUtilization rather than EngineCPUUtilization, because background processes share the host.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero, and RequestCount counts only requests for which a target was chosen. That is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator. A 502 or 504 the load balancer returns after choosing a target is in both RequestCount and HTTPCode_ELB_5XX_Count, so the ratio can understate errors by up to half; the alarm thresholds sit far enough below the objective that it still pages.',
@@ -1587,7 +1601,7 @@ export const codeJudge: Design = {
       'Bare-metal capacity in the Region at the start of a large contest. No software change raises it: it takes reservations or smaller contests. Inside the design, the first to hurt is the submissions table’s write rate, driven by code items.',
     avoided: [
       'A sweeper that scans for stuck submissions. The message sent before the row is the retry timer, and the dead-letter handler gives the rest a final state.',
-      'Server-sent events or WebSockets for verdicts. Polling about 4 times per submission is 8,000 cheap reads a second, with no long-lived connections to drain on a deploy.',
+      'Server-sent events or WebSockets for verdicts. Polling about 4 times per submission is 8,000 cheap reads a second, with no long-lived connections to drain on a deploy, and polls that slow to every 10 seconds after the fifth keep a backlog from multiplying them.',
       'A queue per language. Every host runs every language; queues by class are what the fairness rules need.',
       'A shared cache of compiled binaries. Compiling is about half of a run, and the cache would share state built inside untrusted VMs.',
       'FIFO queues per contestant. The gate already limits each contestant, and standard queues have no throughput ceiling to plan around.',
