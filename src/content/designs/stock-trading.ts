@@ -19,9 +19,9 @@ export const stockTrading: Design = {
       '20 million accounts, 5 million active on a trading day, 2 million connected at the peak right after the open. 10,000 symbols. The market feed sends about 200,000 updates a second during the day and up to 1 million a second in the first minutes after the open.',
       'Prices: the newest price matters more than every tick. A phone gets at most 4 updates a second, a price on screen is about 400 ms old at p95, and 99.9% of the seconds that a probe client watches show a feed heartbeat less than 2 seconds old, over 28 days.',
       'Orders: 6 million a day, 3,000 a second at the peak after the open. 99.9% of Order API requests answered within 300 ms and without a 5xx; 99.9% of orders accepted while their venue session is open get a first answer from the venue within 2 seconds; 99.9% of executions applied to positions within 5 seconds of arriving; all over 28 days.',
-      'An accepted order is durable before the 202, which comes after a write DynamoDB stores across zones. It reaches the venue at least once, made harmless by our client order id; each execution changes positions and cash once in effect, made harmless by the venue’s execution id; and no order stays unknown past the next morning’s reconciliation.',
+      'An accepted order is durable before the 202, which comes after a write DynamoDB stores across zones. It reaches the venue at least once, made harmless by our client order id, or is rejected at its send deadline or canceled while still unsent; each execution changes positions and cash once in effect, made harmless by the venue’s execution id; and no order stays unknown past the next morning’s reconciliation.',
       'A cancel that races a fill ends in one state that matches the venue, and a storm of price updates never slows placing or canceling an order.',
-      'Losing one of three Availability Zones keeps prices, orders and fills inside their objectives.',
+      'Losing one of three Availability Zones keeps prices, orders and fills inside their objectives. Some prices can be grey for up to about 30 seconds while the pub/sub cluster promotes replicas, which the prices budget absorbs.',
     ],
     outOfScope: [
       'The matching engine: orders are executed by outside venues.',
@@ -30,6 +30,8 @@ export const stockTrading: Design = {
       'Charts and price history.',
       'Choosing the best venue per order: each symbol has a fixed list of venues.',
       'Notifications outside the app, such as a phone alert when an order fills.',
+      'Fees and commissions: none are charged, so an order costs or pays exactly its fills.',
+      'Trade busts and corrections by a venue: an execution, once reported, is treated as final here.',
       'More than one Region.',
     ],
   },
@@ -47,7 +49,7 @@ export const stockTrading: Design = {
     {
       name: 'Order',
       description:
-        'accountId and orderId (time ordered), clientOrderId, symbol, side, type, quantity, limit price, holdPx (the price per share held) and heldQty (the shares still held), sessionId, rev (the venue sees orderId-r{rev} as our client order id for the order and each change, and orderId-c{n} for a cancel request), state (accepted, sent, unknown, open, partially filled, filled, canceled, rejected or expired), cumQty and average price, pendingCancel or pendingReplace, checkAt and sessionKey (sessionId#shard, or sessionId#U#shard while unknown; present only while the order is not final), counts of status requests, resendNo (raised by each resend and echoed in every status request’s OrdStatusReqID), firstAnswerAt and ver, which every transition and every resend raises by 1, each with its event; the sweeper’s status claims, which only move checkAt and its counters, are the one exception, so the history stays gapless.',
+        'accountId and orderId (time ordered), clientOrderId, symbol, side, type, quantity, limit price, holdPx (the price per share held) and heldQty (the shares still held), sessionId and rev: the venue sees orderId-r{rev} as our client order id for the order and each change, and orderId-c{n} for a cancel request. State is accepted, sent, unknown, open, partially filled, filled, canceled, rejected or expired, with cumQty, average price and pendingCancel or pendingReplace. checkAt and sessionKey (sessionId#shard, or sessionId#U#shard while unknown) are present only while the order is not final. The item also keeps counts of status requests, resendNo (raised by each resend and echoed in every status request’s OrdStatusReqID), firstAnswerAt and ver. Every transition and every resend of a new order raises ver by 1 and writes its event. The one exception is the sweeper’s bookkeeping claims (a status request, or the resend of a pending cancel or change), which only move checkAt and its counters, so the history stays gapless. An order is due when it is accepted or, if it was queued while the sessions were closed, at 07:00 of the next trading day; its send deadline counts from then. The item stays under 1 KB, so writing it costs 1 write unit, 2 in a transaction.',
     },
     {
       name: 'Idempotency record',
@@ -57,7 +59,7 @@ export const stockTrading: Design = {
     {
       name: 'Execution',
       description:
-        'One fill: accountId, orderId, venue, trade date, the venue’s execution id, quantity, price and whether it came from the order session, the drop copy or the reconciler.',
+        'One fill: accountId, orderId, venue, trade date, the venue’s execution id, quantity, price, whether it came from the order session, the drop copy or the reconciler, and the order’s ver, state and filled quantity as its transaction left them.',
     },
     {
       name: 'Balance and positions',
@@ -80,31 +82,31 @@ export const stockTrading: Design = {
       method: 'WS',
       path: '/stream',
       description:
-        'Opened with a short-lived token. Subscribe and unsubscribe to symbols, up to 100. Pushes at most 4 frames a second with the newest quote of each watched symbol that changed, a heartbeat every second, and the user’s order updates.',
+        'Opened with a short-lived token. Subscribe and unsubscribe to symbols, up to 100. Pushes at most 4 price frames a second with the newest quote of each watched symbol that changed and a heartbeat every second. The user’s order updates are never conflated: each goes out as a message of its own when it happens, outside those 4 frames.',
     },
     {
       method: 'POST',
       path: '/orders',
       description:
-        'Body: clientOrderId (a UUID the app makes when the user taps), symbol, side, type, quantity, limitPrice. Answers 202 with the order accepted, or, for a limit order placed while the sessions are closed (after 16:00 of a trading day and before 07:00 of the next, including weekends and holidays), accepted and queued until the sessions open at 07:00 of the next trading day; a queued order skips the up and queue checks and gets a session by account among the venue’s sessions, and at the 07:00 release the sweeper moves one whose session is not up to an up session of the venue. A retry with the same clientOrderId and body answers 200 with the same order; the same id with another body is a 409. 422 for insufficient buying power or a market order outside the regular session, 429 above 5 orders a second or 100 open orders per account, and 503 with Retry-After when the venue’s sessions are down or backed up, or, for a market order, when the API’s copy of the price stream is stale, in which case nothing was stored.',
+        'Body: clientOrderId (a UUID the app makes when the user taps), symbol, side, type, quantity, limitPrice. Answers 202 with the order accepted. A limit order placed while the sessions are closed (after 16:00 of a trading day and before 07:00 of the next, including weekends and holidays) is accepted and queued until the sessions open at 07:00 of the next trading day. A queued order skips the up and queue checks and gets a session by account among the venue’s sessions; at the 07:00 release the sweeper moves one whose session is not up to an up session of the venue. A retry with the same clientOrderId and body answers 200 with the same order; the same id with another body is a 409. 422 for insufficient buying power or a market order outside the regular session. 429 above 5 orders a second per account, counted by a token bucket in each API task’s memory and so approximate. 503 with Retry-After when the venue’s sessions are down or backed up, or, for a market order, when the API’s copy of the price stream is stale; a 503 stores nothing.',
     },
     {
       method: 'DELETE',
       path: '/orders/{id}',
       description:
-        'Cancels. 200 if the order was never sent and is now canceled; otherwise, for an order that is sent, unknown, open or partially filled, 202 with pendingCancel, and the venue decides. A cancel records the resend number current when it is sent; if the venue answers that it does not know a sent or unknown order and that number is still current, the order never arrived and is canceled with its hold released, and an answer to an older cancel is ignored; the sweeper never resends a new order that has a pending cancel. Repeating it changes nothing. 409 while a change is pending.',
+        'Cancels. 200 if the order was never sent and is now canceled. Otherwise, for an order that is sent, unknown, open or partially filled, 202 with pendingCancel, and the venue decides. A cancel records the resend number current when it is sent. If the venue answers that it does not know a sent or unknown order and that number is still current, the order never arrived and is canceled with its hold released; an answer to an older cancel is ignored. The sweeper never resends a new order that has a pending cancel. Repeating the DELETE changes nothing. An order that is already final is answered with its final state: 200 if it is canceled, 409 otherwise. 409 while a change is pending.',
     },
     {
       method: 'PATCH',
       path: '/orders/{id}',
       description:
-        'Body: limitPrice and a quantity no higher than the current one. 202 with pendingReplace; the venue replaces the order or refuses because it filled first. 409 while a cancel or another change is pending, or while the order is sent or unknown and the venue has not yet acknowledged it.',
+        'Body: limitPrice and a quantity no higher than the current one. 202 with pendingReplace; the venue replaces the order or refuses because it filled first. 409 while a cancel or another change is pending, while the order is sent or unknown and the venue has not yet acknowledged it, or when the order is already final.',
     },
     {
       method: 'GET',
       path: '/orders?status=open, /orders/{id}, /positions',
       description:
-        'Today’s open orders, one order with its fills, and the balance with positions, all read from the account’s items with strongly consistent queries.',
+        'Today’s open orders, one order with its fills, and the balance with positions, all read from the account’s items with strongly consistent queries. An order’s fills are the account’s execution items under the order’s venue and trade date, X#venue#tradeDate, filtered by orderId. GETs have an admission limit of their own, 700 a second in each API task, and get 429 with Retry-After above it, so a wave of reloads is refused before any POST or DELETE.',
     },
     {
       method: 'internal',
@@ -263,7 +265,7 @@ export const stockTrading: Design = {
       {
         title: 'The opening bell floods the sockets',
         narration:
-          'In this first version a gateway writes every update of a watched symbol to the connection as soon as it arrives. A phone watching 20 busy symbols receives up to 200 messages a second, 400 million a second across 2 million phones, far above the 100,000 frames a second a gateway task can push. Phones on weak networks cannot drain them, send buffers grow until the prices on screen are seconds old, and gateways drop connections.',
+          'In this first version a gateway writes every update of a watched symbol to the connection as soon as it arrives. A phone watching 20 busy symbols receives up to 200 messages a second, 400 million a second across 2 million phones, about 3 million per gateway task against the 100,000 frames a second a task can push. Phones on weak networks cannot drain them, send buffers grow until the prices on screen are seconds old, and gateways drop connections.',
         tradeoff:
           'More gateways would spread the connections, not the problem: a slow phone still has more queued than it can receive. A person needs the newest price, so the fix is to send less, not faster.',
         nodes: ['pubsub', 'gateways', 'app'],
@@ -308,7 +310,7 @@ export const stockTrading: Design = {
       {
         title: 'Accept the order and hold buying power',
         narration:
-          'The app sends POST /orders with a clientOrderId it made at the tap. The Order API checks the session window, the symbol and the user’s limits, then writes one transaction: the idempotency record if it does not exist, the order as accepted with checkAt 3 seconds ahead, buyingPower minus the hold only if buyingPower is at least the hold, and the order’s first event. A buy limit holds quantity × limit price; a market buy is sent as a limit 5% above the last price, which the API takes from its own copy of the price stream, and holds that. A sell holds shares the same way. The 202 comes after the commit.',
+          'The app sends POST /orders with a clientOrderId it made at the tap. The Order API checks the session window, the symbol and the user’s limits, then writes one transaction: the idempotency record if it does not exist, the order as accepted with checkAt 3 seconds ahead, buyingPower minus the hold only if buyingPower is at least the hold, and the order’s first event. A buy limit holds quantity × limit price; a market buy is sent as a limit 5% above the last price, which the API takes from its own copy of the price stream, and holds that. A sell holds shares the same way, and a market sell goes out as a limit 5% below the last price. The 202 comes after the commit.',
         tradeoff:
           'Checking the balance and then writing lets two quick orders spend the same cash. A condition evaluated inside the write costs nothing extra and needs no lock or version on the balance, because the change is arithmetic. A retry finds the idempotency record and gets the same order. The cost of the market collar is that a fast market can leave part of a market order unfilled.',
         nodes: ['app', 'api', 'db'],
@@ -324,7 +326,7 @@ export const stockTrading: Design = {
             { label: 'POST p95', value: '60 ms' },
           ],
         },
-        load: { gateways: 59, api: 46, db: 40 },
+        load: { gateways: 59, api: 46, db: 36 },
       },
       {
         title: 'Send under our own order id',
@@ -345,14 +347,14 @@ export const stockTrading: Design = {
             { label: 'Sessions', value: '12 + 3 copy' },
           ],
         },
-        load: { gateways: 59, api: 46, db: 40, broker: 31 },
+        load: { gateways: 59, api: 46, db: 36, broker: 31 },
       },
       {
         title: 'Reports drive the state machine',
         narration:
-          'Acks, fills and cancels come back on the session, and a drop copy session per venue repeats every report of our firm. The venue gateway appends each message to the execution log, keyed by order and one record of an order at a time, before it counts the message as received, so a crash makes the venue resend it. The order updater applies each record in order per order: a fill only by a transaction that also puts its execution record if none exists, moves the order with a write conditional on its ver, changes cash, buying power and the position, and writes an event. A copy of a report already applied changes nothing. After the commit the updater publishes the new state on the user’s channel, which the user’s gateway forwards.',
+          'Acks, fills and cancels come back on the session, and a drop copy session per venue repeats every report of our firm. The venue gateway appends each message to the execution log, keyed by order and one record of an order at a time, before it counts the message as received, so a crash makes the venue resend it. The order updater applies each record in order per order: a fill only by a transaction that also puts its execution record if none exists, moves the order with a write conditional on its ver, changes cash, buying power and the position, and writes an event. A copy of a report already applied changes nothing. After the commit the updater publishes the new state on the user’s channel, which the user’s gateway forwards; a record that turns out to be a repeat still publishes the state its order has, so a batch retried after a crash between the commit and the publish repairs the lost push.',
         tradeoff:
-          'Updating orders straight from the session would lose a report whenever the database is slow and the session must keep reading. The log costs a hop and gives replay; the drop copy doubles the records and turns a report the session lost into one that still arrives. The push is best effort: the app reloads its open orders whenever it reconnects.',
+          'Updating orders straight from the session would lose a report whenever the database is slow and the session must keep reading. The log costs a hop and gives replay; the drop copy doubles the records and turns a report the session lost into one that still arrives. A push travels at most once on the pub/sub: a retried record or the drop copy publishes the state again, and the app reloads its open orders after it reconnects.',
         nodes: ['broker', 'log', 'updater', 'db', 'pubsub', 'gateways', 'app'],
         travel: [
           ['broker', 'log', 'reports'],
@@ -370,7 +372,7 @@ export const stockTrading: Design = {
             { label: 'Fill to position', value: '~300 ms' },
           ],
         },
-        load: { gateways: 59, api: 46, db: 40, broker: 31, log: 23, updater: 17 },
+        load: { gateways: 59, api: 46, db: 36, broker: 31, log: 23, updater: 17 },
       },
       {
         title: 'A cancel races a fill',
@@ -396,14 +398,14 @@ export const stockTrading: Design = {
             { label: 'Cancel to answer', value: '~50 ms' },
           ],
         },
-        load: { gateways: 59, api: 46, db: 40, broker: 31, log: 23, updater: 17 },
+        load: { gateways: 59, api: 46, db: 36, broker: 31, log: 23, updater: 17 },
       },
       {
         title: 'The venue goes quiet',
         narration:
-          'An order is sent and no answer comes. The sweeper asks the venue 3 seconds later and every 10 seconds after, 6 times; still nothing, and it writes sent → unknown and keeps asking every 5 minutes. When the session owner dies, its lease runs out after 10 seconds and a standby task takes the session, logs on with a fresh block of sequence numbers, asks the venue to resend what came after the last report it appended, and sends status requests for the session’s unknown orders. The drop copy settles an order too, as soon as the venue reports it. A venue answer that it does not know the order brings a resend with the same id, up to 3 times, but only before the order’s send deadline; after it, the order is closed as rejected and its hold released, which is safe because the status request travels on the same session after any earlier send and carries the order’s current resend number, so no copy sent before it can still arrive.',
+          'An order is sent and no answer comes. The sweeper asks the venue 3 seconds later and then every 10 seconds, 6 requests in all; still nothing after about a minute, and it writes sent → unknown and keeps asking every 5 minutes. When the session owner dies, its lease runs out after 10 seconds and a standby task takes the session, logs on with a fresh block of sequence numbers, asks the venue to resend what came after the last report it appended, and sends status requests for the session’s unknown orders. The drop copy settles an order too, as soon as the venue reports it. A venue answer that it does not know the order brings a resend with the same id, up to 3 times, but only before the order’s send deadline; after it, the order is closed as rejected and its hold released, which is safe because the status request travels on the same session after any earlier send and carries the order’s current resend number, so no copy sent before it can still arrive.',
         tradeoff:
-          'Resending blindly could buy twice without our own id, and marking failed could leave a live order nobody knows about. Unknown is honest and costs a state the app must show as "pending at the venue". A standby costs a task per spare slot and a failover gap of 10 to 15 seconds for one of 12 sessions; new orders go to the venue’s other sessions meanwhile.',
+          'Resending blindly could buy twice without our own id, and marking failed could leave a live order nobody knows about. Unknown is honest and costs a state the app must show as "pending at the venue". A standby costs a task per spare slot and a failover gap of 10 to 15 seconds for one of 12 sessions. Once the lease has run out, new orders go to the venue’s other sessions; those handed to the dead owner in the up to 10 seconds before that stay accepted until the standby’s sweeper sends them.',
         nodes: ['broker', 'venue', 'log', 'updater', 'db'],
         travel: [
           ['broker', 'venue', 'FIX'],
@@ -418,7 +420,7 @@ export const stockTrading: Design = {
           alerts: ['healthy'],
           custom: [{ label: 'Failover gap', value: '10–15 s' }],
         },
-        load: { gateways: 59, api: 46, db: 40, broker: 31, log: 23, updater: 17 },
+        load: { gateways: 59, api: 46, db: 36, broker: 31, log: 23, updater: 17 },
       },
       {
         title: 'Reconcile with the clearing firm',
@@ -440,14 +442,14 @@ export const stockTrading: Design = {
             { label: 'Unknown after it', value: '0' },
           ],
         },
-        load: { db: 40, log: 23, updater: 17 },
+        load: { db: 36, log: 23, updater: 17 },
       },
       {
         title: 'The open, and a lost zone',
         narration:
-          'At 07:00 the sessions release 100,000 queued limit orders at half their rate, and at 08:45 the Order API scales from 9 to 30 tasks on a schedule. At 09:30 the opening auctions fill about 40,000 of them within seconds while live orders arrive at 3,000 a second; the updater applies the burst in about 3 seconds. The API sends a new order only to a session whose queue is under 1 second: another session of the venue, then the symbol’s next venue, and a 503 with nothing stored when none qualifies. Then a zone is lost: 45 of 135 gateways go, and their 667,000 phones reconnect to the other 90, which then run at 89%. 10 of 30 API tasks and 2 of 6 venue gateway tasks go too; standbys take their sessions.',
+          'At 07:00 the sessions release 100,000 queued limit orders at half their rate, and at 08:45 the Order API scales from 9 to 30 tasks on a schedule. At 09:30 the opening auctions fill about 40,000 of them within seconds while live orders arrive at 3,000 a second; the updater applies the burst as it arrives, about 3 seconds in which the accounts table runs at about 71% of its warmed writes and 86% of its warmed reads. The API sends a new order only to a session whose queue is under 1 second: another session of the venue, then the symbol’s next venue, and a 503 with nothing stored when none qualifies. Then a zone is lost: 45 of 135 gateways go, and about 1.1 million phones reconnect to the other 90: the 667,000 that were on the lost tasks, and 444,000 on surviving tasks whose connections entered through the lost zone’s load balancer node, since cross-zone balancing is on. The 90 then run at 89%. 10 of 30 API tasks and 2 of 6 venue gateway tasks go too; standbys take their sessions. The phones that reconnected reload their orders at random moments over the next 15 minutes, not at once, which takes the 20 API tasks from 69% to about 84%. If the zone also held an ingester, about a third of the symbols are grey for up to about 30 seconds, until the pub/sub cluster has promoted its replicas.',
         tradeoff:
-          'Autoscaling on load would add API tasks minutes after the spike; the open is at the same time every day, so capacity is scheduled. 135 gateways where 80 would carry the peak, and 30 API tasks where 14 would, are the price of losing a zone at the open.',
+          'Autoscaling on load would add API tasks minutes after the spike; the open is at the same time every day, so capacity is scheduled. 135 gateways where 80 would carry the peak, and 30 API tasks where 14 would, are the price of losing a zone at the open. Spreading the reloads keeps 1.1 million reconnects from becoming about 89,000 GETs a second on 20 API tasks; the cost is that a push lost in the gap can stay unrepaired for up to 15 minutes.',
         nodes: ['app', 'api', 'db', 'broker', 'venue', 'pubsub', 'gateways'],
         travel: [
           ['app', 'api', 'order'],
@@ -467,7 +469,7 @@ export const stockTrading: Design = {
             { label: 'API tasks', value: '20 of 30' },
           ],
         },
-        load: { gateways: 89, api: 69, db: 40, broker: 46 },
+        load: { gateways: 89, api: 84, db: 86, broker: 46 },
       },
     ],
   },
@@ -524,7 +526,7 @@ export const stockTrading: Design = {
           from: 'app',
           to: 'api',
           label: 'GET /orders?status=open, GET /positions',
-          note: 'Through the ALB with AWS WAF rate rules. The app does this on every connect and reconnect, because a push sent while it was away is not replayed.',
+          note: 'Through the ALB with AWS WAF rate rules. The app does this at once when the user opens it, because a push sent while it was away is not replayed. After a reconnect of a dropped socket, or when the gateway asks for a reload, it waits a random time of up to 15 minutes, and reloads at once only if it shows an order in flight or the user opens the orders or positions screen, so a mass reconnect cannot become a storm of reads. Each API task also admits at most 700 GETs a second and answers 429 with Retry-After above that.',
         },
         {
           from: 'api',
@@ -573,7 +575,7 @@ export const stockTrading: Design = {
           from: 'ing',
           to: 'cache',
           label: 'SPUBLISH q:{a7} batch 51,220 [375 quotes]',
-          note: 'About 19 KB. The hash tag puts partition 7 of A on one shard; B’s partition 7 lives on a different shard, so one shard failing over silences each partition on only one side. The ingester also rewrites snap:{a7} once a second.',
+          note: 'About 19 KB. The hash tag keeps partition 7 of A on one shard. A tag only fixes a slot, and each shard owns one contiguous range of slots, so the tags are picked (a7 stands for one of them) to hash into the range of the shard meant for them: each shard gets 2 partitions of A and 2 of B, never the same partition of both. B’s partition 7 therefore lives on a different shard, and one shard failing over silences each partition on only one side. The ingester also rewrites snap:{a7} once a second.',
           style: 'async',
         },
         {
@@ -623,8 +625,9 @@ export const stockTrading: Design = {
         {
           from: 'api',
           to: 'api',
-          label: 'checks: session open, ACME tradable, 5/s and 100 open per account; route to V1-3',
-          note: 'ACME’s first venue is V1. Among V1’s logged-on sessions whose last reported queue is under 1 second, the API picks one by account, and with none it tries the symbol’s next venue, then answers 503 (a queued order placed outside session hours skips this check and is moved at the 07:00 release if its session is not up); the order keeps that session for its life, so a cancel goes the same way.',
+          label:
+            'checks: session open, ACME tradable, 5 orders a second per account; route to V1-3',
+          note: 'The rate limit is a token bucket per account in this task’s memory, so it is approximate: requests that reach several tasks can pass a few times 5 a second. It stops a runaway client and protects no money. ACME’s first venue is V1. Among V1’s logged-on sessions whose last reported queue is under 1 second, the API picks one by account, and with none it tries the symbol’s next venue, then answers 503 (a queued order placed outside session hours skips this check and is moved at the 07:00 release if its session is not up); the order keeps that session for its life, so a cancel goes the same way.',
         },
         {
           from: 'api',
@@ -711,21 +714,22 @@ export const stockTrading: Design = {
           from: 'upd',
           to: 'db',
           label:
-            'fill 60 @ 49.98, ExecID E-771: Put X#V1#2026-11-27#E-771 IF not exists; O#o81 cumQty 60, partially filled, ver 4 IF ver = 3; BAL cash − 2,998.80, buyingPower + 1.20; POS#ACME + 60; Put event o81#4',
+            'fill 60 @ 49.98, ExecID E-771: Put X#V1#2026-11-18#E-771 IF not exists; O#o81 cumQty 60, partially filled, ver 4 IF ver = 3; BAL cash − 2,998.80, buyingPower + 1.20; POS#ACME + 60; Put event o81#4',
           note: 'One transaction of five items. The hold was 60 × 50.00 = 3,000.00 and the cost 2,998.80, so 1.20 returns to buying power. If another writer moved the order first, the condition fails and the updater reads again and applies the record to the new state.',
         },
         {
           from: 'upd',
           to: 'cache',
           label: 'SPUBLISH u:{a42} {o81, partially filled, 60 of 100, ver 4}',
-          note: 'After the commit, best effort. The app ignores an update whose ver is not newer than the one it shows.',
+          note: 'After the commit, best effort. The app ignores an update whose ver is not newer than the one it shows. If the function dies between the commit and this publish, the retried record is a repeat, and a repeat publishes too, as in the next step.',
           style: 'async',
         },
         {
           from: 'upd',
           to: 'db',
-          label: 'drop copy of E-771: GetItem X#V1#2026-11-27#E-771 exists, skip',
-          note: 'The drop copy repeats every report, usually a moment later. One strongly consistent read finds the execution and nothing is written.',
+          label:
+            'drop copy of E-771: GetItem X#V1#2026-11-18#E-771 exists, write nothing, publish ver 4 again',
+          note: 'The drop copy repeats every report, usually a moment later. One strongly consistent read finds the execution and nothing is written. The execution record keeps the order’s ver, state and filled quantity as its transaction left them, and a repeat publishes them again; a repeat of a report that is not a fill publishes the order it has just read. So a push lost between a commit and its publish is repaired by the retried record or by the drop copy, and the app drops what is not newer.',
         },
         {
           from: 'upd',
@@ -790,7 +794,7 @@ export const stockTrading: Design = {
           from: 'upd',
           to: 'db',
           label:
-            'apply fill 60 (Put X#V1#2026-11-27#E-812 IF not exists …), partially filled, ver 5',
+            'apply fill 60 (Put X#V1#2026-11-18#E-812 IF not exists …), partially filled, ver 5',
           note: 'A fill is applied whatever the order’s state or pending requests: the venue executed it.',
         },
         {
@@ -830,20 +834,20 @@ export const stockTrading: Design = {
           to: 'db',
           label:
             'Update O#o120 checkAt 11:20:13, statusRequests 1 IF checkAt = 11:20:03 AND ver = 2',
-          note: 'Moving checkAt ahead before acting is the claim: a sweeper that restarts, or two owners overlapping for a moment, act on o120 at most once per checkAt. A status claim is bookkeeping, not a transition, so it leaves ver alone and writes no event; it is the one exception, and a resend claim, by contrast, raises ver and writes its event.',
+          note: 'Moving checkAt ahead before acting is the claim: a sweeper that restarts, or two owners overlapping for a moment, act on o120 at most once per checkAt. A status claim is bookkeeping, not a transition, so it leaves ver alone and writes no event; with the resend of a pending cancel or change, claimed the same way, it is the one exception. The resend of a new order, by contrast, is a claim that raises ver and writes its event.',
         },
         {
           from: 'sweep',
           to: 'venue',
           label: 'OrderStatusRequest ClOrdID o120-r0',
-          note: 'No answer. The sweeper asks again every 10 seconds, 6 times in all. Each request carries o120’s current resend number, 0, in OrdStatusReqID, so an answer can be matched to the resends that came before it.',
+          note: 'No answer. The sweeper asks again every 10 seconds, 6 requests in all, the last at 11:20:53. Each request carries o120’s current resend number, 0, in OrdStatusReqID, so an answer can be matched to the resends that came before it.',
         },
         {
           from: 'sweep',
           to: 'db',
           label:
             'Update O#o120 sent → unknown, ver 3, sessionKey V2-1#U#5, checkAt + 5 min IF ver = 2 AND state = sent',
-          note: 'About a minute after the send. Unknown orders sit under their own index keys, so they can be counted cheaply; the sweeper queries those keys too. The app shows "pending at the venue". The sweeper keeps asking every 5 minutes, and after each logon it asks about every order of the session due within the next 5 minutes.',
+          note: 'At 11:21:03, about a minute after the send, when a seventh request would be due. Unknown orders sit under their own index keys, so they can be counted cheaply; the sweeper queries those keys too. The app shows "pending at the venue". The sweeper keeps asking every 5 minutes, and after each logon it asks about every order of the session due within the next 5 minutes.',
         },
         {
           from: 'copy',
@@ -863,8 +867,8 @@ export const stockTrading: Design = {
           from: 'upd',
           to: 'db',
           label:
-            'Put X#V2#2026-11-27#E-55 IF not exists; O#o120 filled, ver 5, REMOVE checkAt; BAL, POS, events',
-          note: 'When the order session recovers and repeats the same reports, they find the execution and the final state and change nothing. Had the venue answered that it does not know o120, the sweeper would resend NewOrderSingle with the same ClOrdID, up to 3 times, if o120’s send deadline had not passed, and otherwise the updater would close it as rejected and release its hold. Both the sweeper and the updater decide the deadline by the gateway’s receive time stamped on the venue’s answer, and a resend is a claim conditional on the order’s ver that raises it and writes its event, so the two never act on the same answer. A resend is a claim that raises ver and the order’s resend number, every status request carries that number in its OrdStatusReqID, and the updater closes an order as rejected only on an unknown-order answer that carries the current resend number, so an answer to a request sent before the latest resend is ignored.',
+            'Put X#V2#2026-11-18#E-55 IF not exists; O#o120 filled, ver 5, REMOVE checkAt; BAL, POS, events',
+          note: 'When the order session recovers and repeats the same reports, they find the execution and the final state and change nothing. Had the venue answered that it does not know o120, the sweeper would resend NewOrderSingle with the same ClOrdID, up to 3 times, if o120’s send deadline had not passed, and otherwise the updater would close it as rejected and release its hold. Both decide the deadline by the gateway’s receive time stamped on the venue’s answer, so the two never act on the same answer. A resend is a claim conditional on the order’s ver that raises ver and the order’s resend number and writes its event. The updater closes an order as rejected only on an unknown-order answer whose OrdStatusReqID carries the current resend number, so an answer to a request sent before the latest resend is ignored.',
         },
       ],
     },
@@ -901,7 +905,7 @@ export const stockTrading: Design = {
           from: 'standby',
           to: 'sess',
           label: 'reserve outbound 30,001 … 40,000 IF epoch = 8',
-          note: 'The old owner had reserved up to 30,000. Starting above any block ever handed out means the new owner never reuses a sequence number, whatever the old one sent before it died.',
+          note: 'The old owner had reserved up to 30,000. Starting above any block handed out since the day’s first logon, where the numbers restart at 1, means the new owner never reuses a sequence number, whatever the old one sent before it died.',
         },
         {
           from: 'standby',
@@ -927,7 +931,7 @@ export const stockTrading: Design = {
           from: 'standby',
           to: 'log',
           label: 'PutRecords the resent reports',
-          note: 'Repeats of reports already appended are made harmless by the execution id and the forward-only state. Then the sweeper takes V1-3’s due orders, including those due within 5 minutes, and resends or asks about each. The gap was about 12 seconds; new orders went to V1’s other sessions meanwhile.',
+          note: 'Repeats of reports already appended are made harmless by the execution id and the forward-only state. Then the sweeper takes V1-3’s due orders, including those due within 5 minutes, and resends or asks about each. The gap was about 12 seconds. New orders went to V1’s other sessions once the lease had run out at 10:40:08; the few handed to the dead owner before that waited as accepted for this sweep.',
           style: 'async',
         },
       ],
@@ -958,8 +962,8 @@ export const stockTrading: Design = {
         {
           from: 'sched',
           to: 'api',
-          label: '08:45: desired count 9 → 30',
-          note: 'Tasks are ready well before 09:30 and pass their health check only once connected to DynamoDB. Back to target tracking at 50% CPU, with a floor of 9, at 10:30.',
+          label: '08:45: minimum capacity 9 → 30',
+          note: 'A scheduled action raises the service’s minimum and the service scales out to it. Tasks are ready well before 09:30 and pass their health check only once connected to DynamoDB. At 10:30 a second action returns the minimum to 9, and target tracking at 50% CPU decides from there.',
         },
         {
           from: 'venue',
@@ -971,14 +975,15 @@ export const stockTrading: Design = {
         {
           from: 'upd',
           to: 'db',
-          label: 'apply the burst: about 3 seconds at up to 160,000 write units a second',
-          note: 'Each fill is 8 write units on the accounts table. The table was pre-warmed once to 160,000 writes a second, which it keeps, and its quota raised; the burst stays inside the 5-second fill objective.',
+          label:
+            'apply the burst as it arrives: about 3 seconds at about 170,000 write units a second',
+          note: 'Each fill is 8 write units on the accounts table. The table was pre-warmed once to 240,000 writes a second, which it keeps, with its quota raised to 300,000. The burst with live traffic runs it at about 71%, so the Order API’s writes are not throttled in those seconds, and fills stay inside the 5-second objective.',
         },
         {
           from: 'api',
           to: 'api',
           label: '09:30–09:35: 3,000 orders a second, 10,000 reads',
-          note: 'Per account 5 orders a second and 100 open orders; WAF rate rules per address on the ALB.',
+          note: 'Per account 5 orders a second, counted by each task; WAF rate rules per address on the ALB.',
         },
         {
           from: 'api',
@@ -1033,7 +1038,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'Slots per symbol. A flush is skipped while more than 64 KB is unsent; a connection that drains nothing for 30 seconds is closed. Order updates are never conflated: they wait in their own small queue on the connection, and a closed connection is repaired by the app reloading its orders on reconnect. Heartbeats ride in the frames once a second, and the app greys out its prices after 3 seconds without one, so a stuck path shows as stale, not as wrong.',
+        'Slots per symbol. A flush is skipped while more than 64 KB is unsent; a connection that drains nothing for 30 seconds is closed. Order updates are never conflated: they wait in their own small queue on the connection and go out as messages of their own, outside the 4 price frames a second, and a closed connection is repaired by the app reloading its orders after it reconnects. Heartbeats ride in the frames once a second, and the app greys out its prices after 3 seconds without one, so a stuck path shows as stale, not as wrong.',
     },
     {
       question: 'How are gaps in the market feed found and repaired?',
@@ -1077,7 +1082,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'One owner per transition. The Order API creates the order, cancels or changes it while still accepted, and sets pendingCancel or pendingReplace. The venue gateway owns accepted → sent and, through its sweeper, sent → unknown, accepted → rejected at the send deadline, the move of a queued order to an up session at the 07:00 release, resends as claims that raise ver and the resend number, and the claims on checkAt. The order updater owns every change that comes from the venue: open, partially filled, filled, canceled, rejected (including an order the venue does not know after its send deadline, on an answer with the current resend number), expired, a replace taking effect, clearing a pending request, and restoring checkAt to 16:15 when a cancel or change is refused. The reconciler owns nothing directly: it appends records that the updater applies. Every write is conditional on ver and raises it, and every transition and resend writes its event in the same transaction; the one exception is the sweeper’s status claims, which only move checkAt and counters. A report that is not a fill only moves the state forward (accepted, then sent or unknown, then open, partially filled, final); a fill is always applied.',
+        'One owner per transition. The Order API creates the order, cancels or changes it while still accepted, and sets pendingCancel or pendingReplace. The venue gateway owns accepted → sent and, through its sweeper, sent → unknown, accepted → rejected at the send deadline, the move of a queued order to an up session at the 07:00 release, resends as claims that raise ver and the resend number, and the claims on checkAt. The order updater owns every change that comes from the venue: open, partially filled, filled, canceled, rejected (including an order the venue does not know after its send deadline, on an answer with the current resend number), expired, a replace taking effect, clearing a pending request, and restoring checkAt to 16:15 when a cancel or change is refused. The reconciler owns nothing directly: it appends records that the updater applies. Every write is conditional on ver and raises it, and every transition and every resend of a new order writes its event in the same transaction. The one exception is the sweeper’s bookkeeping claims, for a status request or for the resend of a pending cancel or change, which only move checkAt and counters. A report that is not a fill only moves the state forward (accepted, then sent or unknown, then open, partially filled, final); a fill is always applied.',
     },
     {
       question: 'How does a retry stay one order, from the tap to the venue?',
@@ -1121,7 +1126,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'SET buyingPower = buyingPower − :hold IF buyingPower ≥ :hold, inside the order’s transaction; no version on the balance is needed because every change to it is arithmetic. A buy holds quantity × holdPx, where holdPx is the limit, or for a market buy the last price plus 5%, the last price coming from the price stream that every API task follows like a gateway, and a market order is refused with 503 if its partition’s heartbeat is more than 2 seconds old or its quote is flagged stale; it is sent to the venue as a marketable limit so that no fill can cost more than its hold. A sell holds shares by the same condition on available. A buy fill subtracts its cost from cash and returns holdPx minus the fill price for each share to buying power; a final cancel, expiry or reject returns, once, in the transaction that makes the order final, the hold on the shares the venue’s final report says did not fill; shares it says filled stay held until their fills arrive, so a fill that comes after the final report still finds its hold. Each night the reconciler checks that buyingPower equals cash minus the holds, heldQty × holdPx, of every buy order of the account, final or not.',
+        'SET buyingPower = buyingPower − :hold IF buyingPower ≥ :hold, inside the order’s transaction; no version on the balance is needed because every change to it is arithmetic. A buy holds quantity × holdPx, where holdPx is the limit, or for a market buy the last price plus 5%, the last price coming from the price stream that every API task follows like a gateway, and a market order is refused with 503 if its partition’s heartbeat is more than 2 seconds old or its quote is flagged stale. A market buy is sent to the venue as a marketable limit so that no fill can cost more than its hold. A sell holds shares by the same condition on available, and a market sell goes out as a limit 5% below the last price. No fees or commissions are charged, so a buy costs exactly its fills. A buy fill subtracts its cost from cash and returns holdPx minus the fill price for each share to buying power; a final cancel, expiry or reject returns, once, in the transaction that makes the order final, the hold on the shares the venue’s final report says did not fill; shares it says filled stay held until their fills arrive, so a fill that comes after the final report still finds its hold. Each night the reconciler checks that buyingPower equals cash minus the holds, heldQty × holdPx, of every buy order of the account, final or not.',
     },
     {
       question: 'How does each fill reach positions and cash only once in effect?',
@@ -1143,7 +1148,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'The key is venue, trade date and the venue’s execution id, put as X#venue#tradeDate#execId under the order with attribute_not_exists, in one transaction with the order, the balance, the position and the event. A repeat fails that condition and the whole transaction is canceled, so nothing else moves. The updater first does a strongly consistent GetItem on the execution record and skips a repeat without writing, which keeps the drop copy cheap. Records are delivered at least once by the log and by Lambda, made harmless by that record. A fill is applied whatever the order’s state, because the venue has executed it, and it consumes the shares still held for it. Only an execution that no venue report counted, such as one that first appears in the clearing files, finds no hold left; it subtracts its cost from buying power directly, which can make it negative and opens a ticket.',
+        'The key is venue, trade date and the venue’s execution id, put as X#venue#tradeDate#execId under the account with attribute_not_exists, in one transaction with the order, the balance, the position and the event. A repeat fails that condition and the whole transaction is canceled, so nothing else moves. The updater first does a strongly consistent GetItem on the execution record and skips a repeat without writing, which keeps the drop copy cheap. Records are delivered at least once by the log and by Lambda, made harmless by that record. Two transactions that touch one balance item at the same moment, two fills of an account from different shards or a fill and a new order, can end with one of them canceled for a transaction conflict; its writer retries it, and the same conditions keep the retry safe. A fill is applied whatever the order’s state, because the venue has executed it, and it consumes the shares still held for it. Only an execution that no venue report counted, such as one that first appears in the clearing files, finds no hold left; it subtracts its cost from buying power directly, which can make it negative and opens a ticket.',
     },
     {
       question: 'The venue did not answer. Is the order live?',
@@ -1165,7 +1170,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'Persist, then mark sent, then send; treat silence as a question. Each non-final order carries checkAt in a sparse due index keyed by session and shard. The sweeper asks with OrderStatusRequest 3 seconds after acceptance and every 10 seconds, 6 times, then moves the order to unknown and asks every 5 minutes and after every logon. An answer that the venue does not know the order brings a resend with the same ClOrdID, up to 3 times, while the send deadline (20 seconds after the order was due for a market order, 2 minutes for a limit order) has not passed; after it, the updater closes the order as rejected and releases its hold instead, because the status request travels on the same session after any earlier send, so the venue’s answer means no copy sent before that request can still arrive. Both the sweeper and the updater decide the deadline by the gateway’s receive time stamped on the venue’s answer, and a resend is a claim conditional on the order’s ver that raises it and writes its event, so the two never act on the same answer. A resend is a claim that raises ver and the order’s resend number, every status request carries that number in its OrdStatusReqID, and the updater closes an order as rejected only on an unknown-order answer that carries the current resend number, so an answer to a request sent before the latest resend is ignored. The drop copy settles an unknown order as soon as the venue reports it. After the close, an order the venue does not know is closed as rejected, because a day order can no longer execute; and if the venue cannot be reached at all, the 06:00 reconciliation against the clearing files settles it before the next session. So an unknown lasts at most until the next morning.',
+        'Persist, then mark sent, then send; treat silence as a question. Each non-final order carries checkAt in a sparse due index keyed by session and shard. The sweeper asks with OrderStatusRequest 3 seconds after acceptance and then every 10 seconds, 6 requests in all, then moves the order to unknown, about a minute after the send, and asks every 5 minutes and after every logon. An answer that the venue does not know the order brings a resend with the same ClOrdID, up to 3 times, while the send deadline has not passed: 20 seconds for a market order and 2 minutes for a limit order, counted from when the order was due, which is its acceptance or, for a queued order, 07:00 of the next trading day. After the deadline, the updater closes the order as rejected and releases its hold instead. That is safe because the status request travels on the same session after any earlier send, so the venue’s answer means no copy sent before that request can still arrive. Both the sweeper and the updater decide the deadline by the gateway’s receive time stamped on the venue’s answer, so the two never act on the same answer. A resend is a claim conditional on the order’s ver that raises ver and the order’s resend number and writes its event. Every status request carries that number in its OrdStatusReqID, and the updater closes an order as rejected only on an unknown-order answer that carries the current resend number, so an answer to a request sent before the latest resend is ignored. The drop copy settles an unknown order as soon as the venue reports it. After the close, an order the venue does not know is closed as rejected, because a day order can no longer execute; and if the venue cannot be reached at all, the 06:00 reconciliation against the clearing files settles it before the next session. So an unknown lasts at most until the next morning.',
     },
     {
       question: 'How do a cancel racing a fill and a change of price end in one state?',
@@ -1178,7 +1183,7 @@ export const stockTrading: Design = {
         {
           name: 'Change a price by canceling and placing a new order',
           pros: 'Only two kinds of message.',
-          cons: 'The old order can fill while the new one is placed, buying twice, and the order loses its place in the queue.',
+          cons: 'The old order can fill while the new one is placed, buying twice, and a lower quantity loses the place in the queue that a replace would keep.',
         },
         {
           name: 'Pending requests that the venue’s answer resolves, including cancel/replace',
@@ -1187,7 +1192,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'Pending requests, one at a time per order. A cancel sets pendingCancel; the venue answers canceled for what is left or refuses because it filled first, and fills in between are applied as they come. A change sets pendingReplace {rev, limit, quantity}; the quantity can only go down, and if the new limit is higher the API holds the difference on the unfilled shares in the same write and raises holdPx, so the hold covers both versions while the venue decides. Replaced makes the new version current and releases what the new one no longer needs; a refusal restores the old limit and releases the extra hold. The sweeper resends a pending request under the same ClOrdID after 3 seconds, up to 3 times, then asks for the order’s status.',
+        'Pending requests, one at a time per order. A cancel sets pendingCancel; the venue answers canceled for what is left or refuses because it filled first, and fills in between are applied as they come. A change sets pendingReplace {rev, limit, quantity}; the quantity can only go down, and if the new limit is higher the API holds the difference on the unfilled shares in the same write and raises holdPx, so the hold covers both versions while the venue decides. Replaced makes the new version current and releases what the new one no longer needs; a refusal restores the old limit and releases the extra hold. The sweeper resends a pending request under the same ClOrdID after 3 seconds, up to 3 times, then asks for the order’s status. Like a status claim, each of those resends first moves checkAt and a counter under a condition and leaves ver alone, because the request’s event was written when it was set.',
     },
     {
       question: 'How does a venue session fail over without repeating or losing messages?',
@@ -1209,7 +1214,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'A lease item per session: renewed every 2 seconds for 10, taken over only after it has run out by a conditional write that raises the epoch. The lease alone is not trusted: an owner that cannot renew for 6 seconds logs out, it checks its lease before each send, the venue refuses a second logon, and every order write is conditional on the order’s ver. Outbound sequence numbers are reserved in blocks of 10,000 under the epoch, so a new owner starts above any number used; when the venue asks for the gap, it answers with a gap fill and leaves orders to the sweeper. Inbound, the owner checkpoints every second the last report appended to the log with no gap before it, and the new owner asks the venue to resend from there. 6 tasks hold at most 5 sessions each, so after losing a zone 4 tasks still have 20 slots for the 15 sessions.',
+        'A lease item per session: renewed every 2 seconds for 10, taken over only after it has run out by a conditional write that raises the epoch. The lease alone is not trusted: an owner that cannot renew for 6 seconds logs out, it checks its lease before each send, the venue refuses a second logon, and every order write is conditional on the order’s ver. Outbound sequence numbers are reserved in blocks of 10,000 under the epoch, so a new owner starts above any number used that day; both sides restart at 1 at the day’s first logon, at 07:00, where the owner resets the reservation and the inbound checkpoint under its epoch; when the venue asks for the gap, it answers with a gap fill and leaves orders to the sweeper. Inbound, the owner checkpoints every second the last report appended to the log with no gap before it, and the new owner asks the venue to resend from there. 6 tasks hold at most 5 sessions each, so after losing a zone 4 tasks still have 20 slots for the 15 sessions.',
     },
     {
       question: 'What does a venue outage do to new orders?',
@@ -1231,7 +1236,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'The API treats a session as up only if its lease is current and it is logged on, and picks among up sessions whose last reported queue is under 1 second, so an order can still be answered inside the 2-second objective. If none of the symbol’s first venue qualifies, it uses the next venue in the symbol’s list; if none at all, it answers 503 and stores nothing. A limit order queued outside session hours skips these checks and gets a session by account; at the 07:00 release the sweeper moves it to an up session of its venue if its own is not up. Orders already accepted on a session that went down wait for its standby, or for the venue, and can be canceled at once while still unsent; one still unsent at its send deadline, 20 seconds after it was due for a market order and 2 minutes for a limit order, is rejected by the session owner’s sweeper with a write conditional on state accepted, and its hold is released, and the same deadline applies to resends: a sent order the venue says it never received is closed as rejected once past its deadline, judged by the gateway’s receive time on the answer, so nothing goes out an hour late; orders that were sent are unknown until the venue answers, the drop copy reports, or the morning reconciliation.',
+        'The API treats a session as up only if its lease is current and it is logged on, and picks among up sessions whose last reported queue is under 1 second, so an order can still be answered inside the 2-second objective. If none of the symbol’s first venue qualifies, it uses the next venue in the symbol’s list; if none at all, it answers 503 and stores nothing. A limit order queued outside session hours skips these checks and gets a session by account; at the 07:00 release the sweeper moves it to an up session of its venue if its own is not up. Orders already accepted on a session that went down wait for its standby, or for the venue, and can be canceled at once while still unsent. One still unsent at its send deadline, 20 seconds after it was due for a market order and 2 minutes for a limit order, is rejected by the session owner’s sweeper with a write conditional on state accepted, and its hold is released. The same deadline applies to resends: a sent order the venue says it never received is closed as rejected once past its deadline, judged by the gateway’s receive time on the answer, so nothing goes out an hour late. Orders that were sent are unknown until the venue answers, the drop copy reports, or the morning reconciliation.',
     },
     {
       question: 'How do we survive the spike at market open?',
@@ -1253,7 +1258,7 @@ export const stockTrading: Design = {
         },
       ],
       choice:
-        'Scheduled capacity with admission. The API goes from 9 to 30 tasks at 08:45; the gateways stay at 135 all day; the tables are pre-warmed once and keep it; the log has 64 shards. Queued orders are released at 07:00 at half the sessions’ rate, not at 09:30. Each account is limited to 5 orders a second and 100 open orders, and a session whose queue passes 1 second is routed around, to the venue’s other sessions and then the symbol’s next venue, or the order is refused with a 503. The price plane can only lag: its load is capped by conflation, and the only thing placing takes from it is the last price a market order reads from the API’s own memory.',
+        'Scheduled capacity with admission. The API goes from 9 to 30 tasks at 08:45; the gateways stay at 135 all day; the tables are pre-warmed once and keep it; the log has 64 shards. Queued orders are released at 07:00 at half the sessions’ rate, not at 09:30. Each account is limited to 5 orders a second by a token bucket in each API task’s memory, approximate because a client whose requests reach several tasks can pass a few times that, and there to stop a runaway client, not to protect money; and a session whose queue passes 1 second is routed around, to the venue’s other sessions and then the symbol’s next venue, or the order is refused with a 503. The price plane can only lag: its load is capped by conflation, and the only thing placing takes from it is the last price a market order reads from the API’s own memory.',
     },
     {
       question: 'What is the audit trail?',
@@ -1290,7 +1295,7 @@ export const stockTrading: Design = {
       {
         property: 'Buying power',
         promise:
-          'No two orders spend the same cash or shares: the hold is a conditional arithmetic update in the order’s transaction. A hold is released once, in the transaction that makes the order final, and only for the shares the venue’s final report says did not fill. A buy can cost at most its hold, because market buys go to the venue as limits at their collar.',
+          'No two orders spend the same cash or shares: the hold is a conditional arithmetic update in the order’s transaction. A hold is released once, in the transaction that makes the order final, and only for the shares the venue’s final report says did not fill. A buy can cost at most its hold, because market buys go to the venue as limits at their collar and no fees or commissions are charged.',
       },
       {
         property: 'Sending',
@@ -1330,7 +1335,7 @@ export const stockTrading: Design = {
       {
         property: 'Prices',
         promise:
-          'A phone receives at most 4 frames a second, each with the newest quote of each changed symbol it watches; a price the app shows has a heartbeat less than 3 seconds old behind it or is greyed out. Over 28 days, 99.9% of probe-seconds see a heartbeat under 2 seconds old, measured by probes through the public path.',
+          'A phone receives at most 4 price frames a second, each with the newest quote of each changed symbol it watches; a price the app shows has a heartbeat less than 3 seconds old behind it or is greyed out. Over 28 days, 99.9% of probe-seconds see a heartbeat under 2 seconds old, measured by probes through the public path.',
       },
       {
         property: 'Isolation',
@@ -1346,12 +1351,13 @@ export const stockTrading: Design = {
       'DynamoDB applies a conditional write or a transaction atomically and stores it across zones before it answers. Kinesis Data Streams keeps records in order per shard for the retention period, in the order they were accepted; PutRecords alone does not keep order across a partial failure, which is why a producer has one record of an order in flight at a time.',
       'Task clocks agree within milliseconds through the Amazon Time Sync Service; leases have 4 seconds of margin between an owner giving up and a standby taking over.',
       'The pub/sub cluster delivers at most once; nothing that must not be lost travels on it.',
+      'When a shard loses its primary, ElastiCache promotes the replica. Its documentation gives the promotion as typically a few seconds and no figure for noticing the failure, so this design plans for up to 30 seconds from the loss until the gateways are subscribed again on the new primary, a figure to confirm with a failover test.',
       'Each venue session runs an agreed heartbeat interval of 5 seconds, and the venue drops a connection that is silent for about two intervals, so a hard-killed owner’s connection is gone within about 10 seconds, when its lease runs out. A longer agreed interval lengthens the failover gap by the same amount.',
     ],
     doesNotGuarantee: [
       'Every tick. Intermediate updates are conflated away at the ingester and at the connection.',
-      'Fresh prices while a partition switches from ingester A to B, about a second, or while a feed gap waits for its snapshot. The affected symbols are flagged stale.',
-      'Every order update push. A push lost to a pub/sub failover or a dropped socket is repaired when the app reconnects and reloads, or when the gateway asks its clients to reload after a shard failover, spread over a minute.',
+      'Fresh prices while a partition switches from ingester A to B, about a second, or while a feed gap waits for its snapshot. The affected symbols are flagged stale. When a lost zone takes an ingester and shard primaries together, the partitions the surviving ingester publishes on those shards have no other side to follow: about a third of the symbols are greyed for up to about 30 seconds, until the replicas are promoted, and market orders on them get 503 meanwhile.',
+      'Every order update push: the pub/sub delivers at most once. A push lost to a pub/sub failover or a dropped socket is repaired when the app reloads, after it reconnects or after the gateway asks its clients to reload following a shard failover. That reload comes at a random moment in the next 15 minutes, at once only if the app shows an order in flight or the user opens the orders or positions screen, so a push lost in the gap, such as a fill of a resting order, can show up to 15 minutes late unless a newer push for the order arrives first. One lost because the updater died between its commit and its publish is repaired when the retried record, or the drop copy, publishes the state again. The venue gateway pushes its own transitions (sent, unknown, rejected at the send deadline) after their commits with no retried record behind them, so the app also reloads an order that has shown accepted and not queued, sent, or a pending cancel or change for more than 5 seconds, and every 30 seconds while it still does.',
       'A full fill for a market order: it goes out as a limit 5% above the last price, and in a fast market part of it can rest and then expire at the close.',
       'Buying power that never goes negative. Only an execution that no venue report counted, such as one that first appears in the clearing files, finds no hold left; it subtracts its cost directly and opens a ticket.',
       'Orders for symbols whose venues are all down or backed up: they are refused with a 503, not queued.',
@@ -1398,7 +1404,7 @@ export const stockTrading: Design = {
         'Records already applied are applied again when the batch is retried; some fills wait a few seconds.',
       detection: 'Lambda Errors; Updater behind if it lasts.',
       recovery:
-        'Lambda retries the batch from its start. Repeated executions fail their record’s condition, repeated reports find a later state, and nothing changes twice.',
+        'Lambda retries the batch from its start. Repeated executions fail their record’s condition, repeated reports find a later state, and nothing changes twice. A repeat still publishes its order’s state, so a push the crash cut off after its commit goes out on the retry.',
     },
     {
       scenario: 'One log record makes the updater throw on every try.',
@@ -1429,7 +1435,7 @@ export const stockTrading: Design = {
       impact:
         'Its partitions go silent; each gateway follows those partitions from B after a second, so prices on screen pause for about a second.',
       detection:
-        'Feed gaps and the ingester’s own metrics go missing; Prices stale only if B also fails.',
+        'Feed gaps and the ingester’s own metrics go missing; Prices stale only if B also fails, or if a shard fails over while A is away.',
       recovery:
         'The container service starts A again; gateways stay on B for those partitions until B has trouble. Each ingester is a service of one task, deployed with at most 100% and at least 0%, so two copies never hold one vendor session.',
     },
@@ -1446,7 +1452,7 @@ export const stockTrading: Design = {
         'Its price partitions are silent for a second before gateways read them from the other ingester, whose copies live on other shards. Order updates published to that shard during the failover are lost.',
       detection: 'ElastiCache failover events through SNS; gateway resubscription counts.',
       recovery:
-        'Gateways reconnect to the promoted primary and subscribe again; a gateway whose subscriber was disconnected by the output buffer limit does the same. Each gateway tells the connections whose user channels live on that shard to reload their orders, spread over a minute.',
+        'Gateways reconnect to the promoted primary and subscribe again; a gateway whose subscriber was disconnected by the output buffer limit does the same. Each gateway tells the connections whose user channels live on that shard to reload their orders, which each app does at a random moment in the next 15 minutes, or at once if it shows an order in flight.',
     },
     {
       scenario: 'A phone on a poor network cannot drain its socket.',
@@ -1462,7 +1468,7 @@ export const stockTrading: Design = {
         'Order API writes fail with 5xx after the SDK’s retries, and the updater falls behind, so fills reach positions late.',
       detection: 'Orders DB throttled; API errors; Updater behind.',
       recovery:
-        'Raise the warm throughput and the quota and find the hot key: a single account is limited to 5 orders a second, so a hot partition points at a bug. Nothing is lost: an unwritten order was never accepted, and unapplied records wait in the log.',
+        'Raise the warm throughput and the quota and find the hot key: each API task limits an account to 5 orders a second, so a hot partition points at a bug or at a client spreading a flood over the tasks. Nothing is lost: an unwritten order was never accepted, and unapplied records wait in the log.',
     },
     {
       scenario: 'The clearing file shows an execution we never recorded.',
@@ -1474,11 +1480,11 @@ export const stockTrading: Design = {
     {
       scenario: 'An Availability Zone is lost at the open.',
       impact:
-        '45 of 135 gateways, 10 of 30 API tasks and 2 of 6 venue gateway tasks go. 667,000 phones reconnect within about 15 seconds; the sessions those 2 tasks held fail over in 10 to 15 seconds. The pub/sub replicas in other zones are promoted.',
+        '45 of 135 gateways, 10 of 30 API tasks and 2 of 6 venue gateway tasks go. About 1.1 million phones reconnect within about 25 seconds: the 667,000 on the lost tasks, and 444,000 on surviving tasks whose connections entered through the lost zone’s load balancer node, which cross-zone balancing lets reach any task. The sessions those 2 tasks held fail over in 10 to 15 seconds. The pub/sub replicas in other zones are promoted, which this design plans at up to 30 seconds. If the lost zone also held an ingester, as it does in 2 cases of 3, the partitions of the surviving ingester on those shards, about a third of the symbols, have no other side to follow: they are greyed until the promotion ends, and market orders on them get 503 meanwhile, which count against the Order API objective. Order pushes published to those shards in that time are lost.',
       detection:
-        'NLB HealthyHostCount and ZonalHealthStatus, ECS RunningTaskCount, Session down, ElastiCache failover events.',
+        'NLB HealthyHostCount and ZonalHealthStatus, ECS RunningTaskCount, Session down, ElastiCache failover events, and Prices stale if symbols stay grey.',
       recovery:
-        'The 90 gateways run at 89% and the 20 API tasks at 69%; ECS starts replacements in the other zones. DynamoDB, Kinesis and Lambda are regional and keep going.',
+        'The load balancer takes the lost zone’s address out of DNS, whose records live 60 seconds, and the app tries another address when one does not answer. The 90 gateways run at 89% and the 20 API tasks at 69%, about 84% while phones reload: the 1.11 million that reconnected and the 296,000 others whose order channel was on a promoted shard each reload at a random moment in the next 15 minutes, about 3,100 GETs a second, and each API task refuses GETs above 700 a second before it would refuse an order. ECS starts replacements in the other zones, the probe lost with the zone among them. DynamoDB, Kinesis and Lambda are regional and keep going.',
     },
   ],
   capacity: {
@@ -1505,7 +1511,7 @@ export const stockTrading: Design = {
       {
         label: 'Pub/sub egress',
         value: 'about 0.4 Gbps per shard primary, 0.5 with the API tasks',
-        math: '8 shards, each with 2 of A’s 16 partitions: 3 MB/s × 2 ÷ 16 = 0.375 MB/s per shard, × 135 gateways ≈ 51 MB/s ≈ 0.4 Gbps, about 0.5 Gbps with the 30 API tasks at the open that also follow the stream. Order pushes add 4.7 transitions per order × 3,000 ≈ 14,100 small messages a second across the shards.',
+        math: '8 shards, each with 2 of A’s 16 partitions: 3 MB/s × 2 ÷ 16 = 0.375 MB/s per shard, × 135 gateways ≈ 51 MB/s ≈ 0.4 Gbps, about 0.5 Gbps with the 30 API tasks at the open that also follow the stream. Order pushes add 4.7 transitions per order × 3,000 ≈ 14,100 small messages a second, plus one for each of the drop copy’s 7,350 repeats, about 21,450 across the shards, negligible next to prices.',
       },
       {
         label: 'Without conflation per connection',
@@ -1524,13 +1530,19 @@ export const stockTrading: Design = {
       },
       {
         label: 'Reconnect after a lost zone',
-        value: 'about 15 seconds',
-        math: '2M ÷ 3 ≈ 667,000 phones; 90 tasks × 500 new connections/s = 45,000/s → about 15 s, with the app spreading its retries.',
+        value: 'about 1.1 million phones in about 25 seconds',
+        math: 'On the lost tasks: 2M ÷ 3 ≈ 667,000 phones. With cross-zone balancing on, each zone’s load balancer node carries a third of the connections of every task, so a third of the 1.33M phones on surviving tasks drop with the lost node: 444,000. 1.11M ÷ (90 tasks × 500 new connections/s = 45,000/s) ≈ 25 s, with the app spreading its retries.',
+      },
+      {
+        label: 'Reloads after a lost zone',
+        value: 'about 3,100 GETs a second for 15 minutes; 20 API tasks at about 84%',
+        math: 'Phones that owe a reload: the 1.11M that reconnected, plus a third of the other 0.89M, whose order channel was on a shard that lost its primary: 296,000, so 1.41M. × 2 GETs ÷ 900 s ≈ 3,130/s. 13,750 + 3,130 = 16,880/s ÷ 20 tasks = 844/s, 84%, and GETs are 13,130 ÷ 20 ≈ 657/s per task, under the limit of 700. Reads on the accounts table go from about 29,000 to about 32,200 units a second, 40% of 80,000. Reloading at once, the 1.11M alone would send 2.22M GETs in those 25 seconds, about 89,000 a second, more than four times what 20 tasks serve.',
       },
       {
         label: 'Order API',
-        value: '13,750 requests a second at the open; 30 tasks at 46%, 20 after a zone at 69%',
-        math: '3,000 orders + 750 cancels and changes + 10,000 read requests = 13,750/s. ÷ 30 = 458/s per task; ÷ 20 = 688/s. 14 tasks would run at 98%. Outside 08:45–10:30, 9 tasks.',
+        value:
+          '13,750 requests a second at the open; 30 tasks at 46%, 20 after a zone at 69%, about 84% while phones reload',
+        math: '3,000 orders + 750 cancels and changes + 10,000 read requests = 13,750/s. ÷ 30 = 458/s per task; ÷ 20 = 688/s, and 844/s with the reloads that follow a lost zone, below. 14 tasks would run at 98%. Outside 08:45–10:30, 9 tasks.',
       },
       {
         label: 'Session messages',
@@ -1560,13 +1572,13 @@ export const stockTrading: Design = {
       },
       {
         label: 'Accounts table writes',
-        value: 'about 63,600 write units a second, 40% of 160,000',
+        value: 'about 63,600 write units a second, 27% of 240,000',
         math: 'Per order: create 3 items × 2 = 6; sent 2; ack 2; 1.2 fills × 4 items × 2 = 9.6; 20% cancels × (2 + 4) = 1.2; 5% changes × (4 + 4) = 0.4. 21.2 × 3,000 = 63,600/s, plus about 14,000 writes a second on the due index.',
       },
       {
         label: 'Auction burst',
-        value: 'about 3 seconds to apply',
-        math: '40,000 fills × 8 = 320,000 write units, plus about 3 s × 63,600 of live traffic ≈ 510,000 at 160,000/s ≈ 3.2 s, inside the 5-second fill objective.',
+        value: 'about 170,000 write units a second for about 3 seconds, 71% of 240,000',
+        math: '40,000 fills × 8 = 320,000 write units over the 3 s in which their reports arrive ≈ 106,700/s, plus 63,600/s of live traffic ≈ 170,300/s, 71% of 240,000. The burst is applied as it arrives, inside the 5-second fill objective, and the Order API’s writes keep their room. A table warmed to 160,000 would be asked for 106% in those seconds and would throttle order writes together with fills, which is why it is warmed to 240,000.',
       },
       {
         label: 'Events table writes',
@@ -1575,25 +1587,26 @@ export const stockTrading: Design = {
       },
       {
         label: 'Accounts table reads',
-        value: 'about 28,300 read units a second, 35% of 80,000',
-        math: 'API 10,000 requests × at least 1 unit = 10,000. Updater: the first copy of a fill reads the execution record and the order, 3,600 × 2 = 7,200, and every other record one read, 11,100; 28,300 ÷ 80,000 ≈ 35%. The auction adds 40,000 first copies × 2 + 40,000 drop copies × 1 = 120,000 reads over about 3 seconds, about 40,000 a second, so about 68,000, 85% of 80,000.',
+        value:
+          'about 29,000 read units a second, 36% of 80,000, the busiest of the tables’ figures at the steady peak',
+        math: 'API: 10,000 read requests × at least 1 unit = 10,000, and 750 cancels and changes that each read the order first. Updater: the first copy of a fill reads the execution record and the order, 3,600 × 2 = 7,200, and every other record one read, 11,100; 29,050 ÷ 80,000 ≈ 36%. The auction adds 40,000 first copies × 2 + 40,000 drop copies × 1 = 120,000 reads over about 3 seconds, about 40,000 a second, so about 69,000, 86% of 80,000.',
       },
       {
         label: 'Storage',
         value: 'about 2 TB a year in each of accounts and events',
-        math: 'Events: 6M × 4.7 × 300 B ≈ 8.5 GB a day × 250 trading days ≈ 2.1 TB. Accounts: orders 6 GB + executions 2.2 GB + idempotency 0.6 GB ≈ 9 GB a day ≈ 2.2 TB.',
+        math: 'Events: 6M × 4.7 × 300 B ≈ 8.5 GB a day × 250 trading days ≈ 2.1 TB. Accounts: orders 6M × just under 1 KB ≈ 6 GB + executions 2.2 GB ≈ 8.2 GB a day ≈ 2.05 TB; idempotency records, 0.6 GB a day, expire after 7 days and stay near 4 GB.',
       },
       {
         label: 'Error budgets over 28 days',
         value: 'API 0.1%; first answers 0.1% late; fills 0.1% late; prices 0.1% of probe-seconds',
-        math: '28 × 86,400 × 3 probes = 7.26M probe-seconds; 0.1% ≈ 40 minutes of total staleness. A 6-hour period at 0.05% is half the budget.',
+        math: '28 × 86,400 × 3 probes = 7.26M probe-seconds; 0.1% ≈ 40 minutes of total staleness. The alarms’ slow clauses page when a 6-hour period passes 0.04%, less than half of the 0.1% allowed.',
       },
     ],
     implications: [
       'Conflation decides the price plane twice: at the source it caps the stream at 100,000 quotes a second, so every gateway can take all of it; at the connection it caps a phone at 4 frames a second, so 2 million phones are 8 million frames, not 400 million messages.',
       'The order path is small next to prices, 3,000 orders a second against 8 million frames, but each order is about 30 write units across two tables and a fill is a five-item transaction. DynamoDB, pre-warmed and with raised quotas, is the part to size for the open; the venues’ agreed rates are the limit we cannot buy.',
-      'The open is a schedule, not a surprise: queued orders leave at 07:00, the API scales at 08:45, tables stay warm, and the log and updater have room for the auction burst. Autoscaling covers the rest of the day.',
-      'Zone loss is sized everywhere: 135 gateways where 80 carry the peak, 30 API tasks where 14 do, 6 venue gateway tasks with 5 slots each for 15 sessions, and two ingesters in different zones.',
+      'The open is a schedule, not a surprise: queued orders leave at 07:00, the API scales at 08:45, tables stay warm, and the accounts table, the log and the updater have room for the auction burst. Autoscaling covers the rest of the day.',
+      'Zone loss is sized everywhere: 135 gateways where 80 carry the peak, 30 API tasks where 14 do, 6 venue gateway tasks with 5 slots each for 15 sessions, and two ingesters in different zones. The reloads that follow a mass reconnect are spread over 15 minutes because, sent at once, they would be more than four times what the surviving API tasks serve.',
       'Deploys never lower capacity at the open. API: minimum healthy 100%, maximum 150%, a task counted ready only when its health check reaches DynamoDB. Gateways: deployed outside 08:00 to 17:00, at most 120%, 27 new tasks at a time, each old task closing its connections over 60 seconds so phones move gradually. Venue gateways: one task at a time, after its sessions have moved to a standby. Ingesters: one at a time, each at most 100% and at least 0%.',
       'Every session can fail over in seconds, so what bounds an order’s uncertainty is the venue, not us: a venue that does not answer leaves orders unknown until it does, the drop copy reports, or the morning.',
     ],
@@ -1623,7 +1636,7 @@ export const stockTrading: Design = {
         part: 'Pub/sub',
         service:
           'Amazon ElastiCache for Valkey, cluster mode enabled, 8 shards of a primary and one replica in another zone, Multi-AZ with automatic failover',
-        why: 'Sharded pub/sub (SPUBLISH, SSUBSCRIBE) keeps each partition’s messages inside its shard instead of crossing the whole cluster. The same cluster holds the snapshot keys and the users’ order-update channels. Nothing on it must survive: prices are rebuilt from the next batch or a snapshot, pushes from a reload.',
+        why: 'Sharded pub/sub (SPUBLISH, SSUBSCRIBE) keeps each partition’s messages inside its shard instead of crossing the whole cluster. The same cluster holds the snapshot keys and the users’ order-update channels. Nothing on it must survive: prices are rebuilt from the next batch or a snapshot, pushes from a repeated record or a reload.',
         watch:
           'EngineCPUUtilization, NetworkBytesOut, NetworkBaselineUsageOutPercentage, NetworkBandwidthOutAllowanceExceeded, CurrConnections and PubSubShardChannels per node; failover events through SNS.',
       },
@@ -1631,15 +1644,15 @@ export const stockTrading: Design = {
         part: 'Order API',
         service:
           'An Application Load Balancer with AWS WAF, in front of Amazon ECS on AWS Fargate: tasks of 2 vCPU, 9 outside the open and 30 from 08:45 to 10:30 by Application Auto Scaling scheduled actions, then target tracking at 50% CPU; minimum healthy 100%, maximum 150%',
-        why: 'Tasks that validate, write the order transaction and hand off to the session owner; each also follows the 16 price partitions in memory, like a gateway, only to price the collar of market orders. The load balancer serves only this API, so its error ratio is this service’s.',
+        why: 'Tasks that validate, write the order transaction and hand off to the session owner; each also follows the 16 price partitions in memory, like a gateway, only to price the collar of market orders. Each task admits at most 700 GETs a second, so reloads after a mass reconnect cannot crowd out orders. The load balancer serves only this API, so its error ratio is this service’s.',
         watch:
           'ALB RequestCount, TargetResponseTime, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count and HealthyHostCount; WAF BlockedRequests; ECS CPUUtilization. Custom: LiveAccepted, OnTimeAcks for unsent cancels of live orders within 2 seconds, Refused503, SessionsDown, UnknownOrders.',
       },
       {
         part: 'Orders DB',
         service:
-          'Amazon DynamoDB, on-demand, with point-in-time recovery and deletion protection: accounts (balance, positions, orders, executions and idempotency records under the account; a sparse global secondary index due on sessionKey and checkAt, keys only, pre-warmed to 40,000 writes a second, its default quota, for about 14,000 a second at the peak and 27,000 in the auction burst), pre-warmed to 160,000 writes and 80,000 reads a second with quotas raised to 200,000 and 100,000; events, pre-warmed to 80,000 writes with its quota raised to 100,000; sessions',
-        why: 'Conditional writes and transactions are the holds, the transitions, the execution dedup and the leases; every item of one account shares its partition key, and a single account is limited to 5 orders a second, far under a partition’s limit. Pre-warming the tables once means the open needs no scaling.',
+          'Amazon DynamoDB, on-demand, with point-in-time recovery and deletion protection: accounts (balance, positions, orders, executions and idempotency records under the account; a sparse global secondary index due on sessionKey and checkAt, keys only, pre-warmed to 40,000 writes a second, its default quota, for about 14,000 a second at the peak and 27,000 in the auction burst), pre-warmed to 240,000 writes and 80,000 reads a second with quotas raised to 300,000 and 100,000; events, pre-warmed to 80,000 writes with its quota raised to 100,000; sessions',
+        why: 'Conditional writes and transactions are the holds, the transitions, the execution dedup and the leases; every item of one account shares its partition key, and an account’s orders, limited to 5 a second by each API task, stay far under a partition’s limit in normal use. Pre-warming the tables once means the open needs no scaling.',
         watch:
           'ThrottledRequests by operation, WriteThrottleEvents for the due index, WriteKeyRangeThroughputThrottleEvents, ConsumedWriteCapacityUnits, ConsumedReadCapacityUnits, TransactionConflict, ConditionalCheckFailedRequests and SuccessfulRequestLatency.',
       },
@@ -1649,7 +1662,7 @@ export const stockTrading: Design = {
           'Amazon ECS on AWS Fargate, 6 tasks of 4 vCPU, 2 per zone, each holding at most 5 of the 15 FIX sessions; private connectivity to each venue through AWS Direct Connect or AWS Site-to-Site VPN, as the venue requires',
         why: 'Each task owns sessions through leases in the sessions table and runs the sweeper for them. Venue credentials come from AWS Secrets Manager.',
         watch:
-          'ECS CPUUtilization and RunningTaskCount. Custom: session state, queue seconds per session, StatusRequests, UnknownOrders, AppendRetries.',
+          'ECS CPUUtilization and RunningTaskCount. Custom: session state, queue seconds per session, StatusRequests, AppendRetries.',
       },
       {
         part: 'Execution log',
@@ -1676,8 +1689,8 @@ export const stockTrading: Design = {
       },
       {
         part: 'Price probes',
-        service: 'Amazon ECS on AWS Fargate, 3 small tasks, one per zone',
-        why: 'Each holds a real connection through the NLB, watches 5 symbols and counts, every second, whether its newest heartbeat left the ingester less than 2 seconds ago. They are the independent measure of what users see.',
+        service: 'Amazon ECS on AWS Fargate, a service of 3 small tasks spread over the zones',
+        why: 'Each holds a real connection through the NLB, watches 5 symbols and counts, every second, whether its newest heartbeat left the ingester less than 2 seconds ago. They are the independent measure of what users see. A probe lost with its zone is started again by ECS in another zone, so it costs minutes of its own probe-seconds and not a third of the budget for as long as the zone is away.',
         watch: 'Custom: FreshSeconds, with no dimensions.',
       },
       {
@@ -1695,14 +1708,14 @@ export const stockTrading: Design = {
       },
     ],
     limits: [
-      'A Network Load Balancer cannot carry AWS WAF; WAF attaches to an Application Load Balancer, CloudFront or API Gateway. NLB cross-zone load balancing is off by default. A TLS listener’s idle timeout is 350 seconds and cannot be changed. ActiveFlowCount_TLS and NewFlowCount_TLS are reported only when nonzero.',
+      'A Network Load Balancer cannot carry AWS WAF; WAF attaches to an Application Load Balancer, CloudFront or API Gateway. NLB cross-zone load balancing is off by default. An NLB has one node and one address per enabled zone and its DNS records live 60 seconds, so a connection lives and dies with the node it entered through, whichever zone its target is in. An NLB scales with traffic by itself, and a minimum capacity can be reserved in load balancer capacity units for a known spike such as the open or a mass reconnect. A TLS listener’s idle timeout is 350 seconds and cannot be changed. ActiveFlowCount_TLS and NewFlowCount_TLS are reported only when nonzero.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates; HTTPCode_ELB_5XX_Count has only load balancer and zone dimensions and is reported only when nonzero; RequestCount counts only requests for which a target was chosen. That is why the error ratio adds HTTPCode_ELB_5XX_Count to its denominator.',
-      'A Kinesis shard takes 1 MB or 1,000 records a second of writes; a PutRecords call takes up to 500 records. Retention is 24 hours by default and up to 365 days. A stream can have up to 20 registered consumers, enhanced fan-out included.',
+      'A Kinesis shard takes 1 MB or 1,000 records a second of writes; a PutRecords call takes up to 500 records. Retention is 24 hours by default and up to 365 days. A stream can have up to 20 enhanced fan-out consumers.',
       'A Lambda Kinesis event source mapping has a parallelization factor of 1 to 10 and keeps order per partition key. By default it retries a failed batch until the records expire; an on-failure destination in SQS or SNS receives only metadata about the batch, while an S3 destination also receives the invocation record. The default concurrency quota is 1,000 per Region.',
       'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A transactional write costs double, and TransactWriteItems takes up to 100 items. A new on-demand table starts at 4,000 writes and 12,000 reads a second; warm throughput can be raised ahead and never decreases.',
       'The default on-demand quota is 40,000 read and 40,000 write request units a second for a table and for each of its global secondary indexes, adjustable; there is no account-level throughput quota for on-demand tables. Pre-warming is allowed only up to the quota, so the quotas are raised first.',
       'A global secondary index is eventually consistent. Adding its key attribute costs one index write, changing it two, removing it one, and changing only attributes outside a keys-only index costs none. An index short of capacity throttles writes to its table.',
-      'ElastiCache metrics are per node. Sharded pub/sub needs cluster mode enabled. Replication is asynchronous, and failover events arrive through SNS.',
+      'ElastiCache metrics are per node. Sharded pub/sub needs cluster mode enabled, where each shard owns one contiguous range of slots. Replication is asynchronous, and failover events arrive through SNS. With Multi-AZ, a lost primary’s replica is promoted, typically in a few seconds by the documentation, which gives no figure for detecting the failure.',
       'SQS metrics arrive once a minute, and an idle queue can take up to 15 minutes to report again, which is why a parked record is also counted by the updater.',
       'ECS maximumPercent counts running, pending and stopping tasks, and minimumHealthyPercent rounds up. A Fargate task has at most 16 vCPU.',
       'A CloudWatch alarm reads more data points than its evaluation periods, the evaluation range; with missing data treated as breaching, an alarm that needs all its periods breaching fires only once the last real good point has left that range. Delays caused by missing data are written here as a few minutes.',
@@ -1734,16 +1747,16 @@ export const stockTrading: Design = {
       objective: 'Prices current',
       target: '99.9% of probe-seconds with a heartbeat less than 2 seconds old, over 28 days',
       measure:
-        'Each of the 3 probes, one per zone and connected through the NLB like a phone, publishes every minute FreshSeconds, the seconds in which its newest heartbeat left the ingester less than 2 seconds earlier; a broken connection counts as not fresh. The denominator is a fixed 180 probe-seconds per minute (3 probes × 60), consistent with the 28-day budget, so a dead probe’s seconds count as stale, and a minute with no data counts as all stale.',
+        'Each of the 3 probes, spread over the zones and connected through the NLB like a phone, publishes every minute FreshSeconds, the seconds in which its newest heartbeat left the ingester less than 2 seconds earlier; a broken connection counts as not fresh. The denominator is a fixed 180 probe-seconds per minute (3 probes × 60), consistent with the 28-day budget, so a dead probe’s seconds count as stale until ECS has started it again, in another zone if its own is lost, and a minute with no data counts as all stale.',
     },
   ],
   alarms: [
     {
       name: 'API errors',
       metric:
-        'On the API load balancer, over 5-minute windows: (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / (RequestCount + HTTPCode_ELB_5XX_Count), each count read as zero when absent, above 0.5% in 2 of the last 3 windows or above 0.04% over a 6-hour period, a missing ratio counted as breaching; or p99.95 TargetResponseTime above 250 ms in 2 of the last 3 windows or over a 6-hour period; or HealthyHostCount Minimum below 3 for 2 consecutive 1-minute periods',
+        'On the API load balancer, over 5-minute windows: (HTTPCode_Target_5XX_Count + HTTPCode_ELB_5XX_Count) / (RequestCount + HTTPCode_ELB_5XX_Count), each count read as zero when absent, above 0.5% in 2 of the last 3 windows or above 0.04% over a 6-hour period, a clause counting only when its window or period holds at least 20 failed requests, a missing ratio counted as breaching; or p99.95 TargetResponseTime above 250 ms in 2 of the last 3 windows or over a 6-hour period; or HealthyHostCount Minimum below 3 for 2 consecutive 1-minute periods',
       meaning:
-        'Requests fail or are slow: tasks down, DynamoDB throttling or admission refusing. Without a page, errors stay at or under 0.04% in every 6-hour period and slow answers under 0.05% in every 6-hour period, together under the 0.1% allowed, and 250 ms is tighter than 300. The quietest 5 minutes still carry about 30,000 requests, so one 5xx cannot page. With every task down RequestCount can be absent, but HTTPCode_ELB_5XX_Count is present, so the ratio reads 100% instead of going missing; a ratio missing entirely is counted as breaching. It returns to OK once the windows it reads are back under every threshold.',
+        'Requests fail or are slow: tasks down, DynamoDB throttling or admission refusing. Without a page, errors stay at or under 0.04%, or under 20 requests, in every 6-hour period and slow answers under 0.05% in every 6-hour period, together under the 0.1% allowed, and 250 ms is tighter than 300. The floor of 20 failed requests keeps a single 5xx in a quiet hour from paging, whatever the traffic then; with every task down in such an hour, the HealthyHostCount clause pages. With every task down RequestCount can be absent, but HTTPCode_ELB_5XX_Count is present, so the ratio reads 100% instead of going missing; a ratio missing entirely is counted as breaching. It returns to OK once the windows it reads are back under every threshold.',
     },
     {
       name: 'Orders late to venue',
