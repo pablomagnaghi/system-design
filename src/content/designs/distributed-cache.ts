@@ -5,7 +5,7 @@ export const distributedCache: Design = {
   title: 'Distributed cache',
   summary:
     'Put a shared, in-memory cache in front of a database so reads take a millisecond instead of tens, without serving data that stays wrong, melting the database on a miss storm or losing everything when a node dies.',
-  minutes: 9,
+  minutes: 10,
   difficulty: 'Medium',
   requirements: {
     functional: [
@@ -29,7 +29,30 @@ export const distributedCache: Design = {
     ],
   },
   entities: [
-    { name: 'Entry', description: 'Key, value, expiry and a version or timestamp.' },
+    {
+      name: 'Entry',
+      description: 'Key, value, expiry and the row version it was loaded with.',
+    },
+    {
+      name: 'Key family',
+      description:
+        'Keys of one kind, such as prices, profiles or catalog, that share a TTL and the choice of versioned fills or not.',
+    },
+    {
+      name: 'Tombstone',
+      description:
+        'A short-lived marker that a delete leaves under a versioned key: the highest row version seen, so an older fill is rejected.',
+    },
+    {
+      name: 'Load lock',
+      description:
+        'A per-key lock with an expiry and the loader’s token, so that about one request loads a missing key.',
+    },
+    {
+      name: 'Change event',
+      description:
+        'One committed row change from the database’s log: the row key, its version and its commit time.',
+    },
     {
       name: 'Shard',
       description: 'A primary node and its replicas, owning part of the key space.',
@@ -47,8 +70,9 @@ export const distributedCache: Design = {
     },
     {
       method: 'internal',
-      path: 'set(key, value, ttl) · delete(key)',
-      description: 'Set after loading from the database; delete when the data changes.',
+      path: 'set(key, value, version, ttl) · delete(key, version)',
+      description:
+        'Set after loading from the database; delete when the data changes. The version is the row version, which orders fills and deletes in the families with versioned fills.',
     },
   ],
   dataFlow: [
@@ -203,9 +227,9 @@ export const distributedCache: Design = {
       {
         title: 'Hit: answer from memory',
         narration:
-          'The shard has the key and answers from memory in well under a millisecond. Each shard has a replica that can take over or serve reads.',
+          'The shard has the key and answers from memory in well under a millisecond. Each shard has a replica in another zone that takes over if the primary fails; reads go to the primary. Once the shards carry the reads, most of the database read replicas that strained under 50K reads a second are removed, so the database bar now shows a smaller fleet, about half used by the misses.',
         tradeoff:
-          'Replicas give failover and extra read capacity. Replication is asynchronous to keep writes fast, so right after a failover a few recent writes can be missing. A lost fill is only an extra miss. A lost delete is worse: the old value is served again until its TTL, or until the change stream is replayed.',
+          'Replicas give failover. Reading from them would add capacity the shards do not need, and their replication lag to the staleness, so they serve no reads. Replication is asynchronous to keep writes fast, so right after a failover a few recent writes can be missing. A lost fill is only an extra miss. A lost delete is worse: the old value is served again until its TTL, or until the change stream is replayed.',
         nodes: ['shardA', 'shardB', 'shardC'],
         travel: [
           ['ring', 'shardA'],
@@ -219,7 +243,7 @@ export const distributedCache: Design = {
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
-        load: { shardA: 30, shardB: 35, shardC: 30, db: 15 },
+        load: { shardA: 30, shardB: 35, shardC: 30, db: 45 },
       },
       {
         title: 'Miss: only one request loads',
@@ -237,7 +261,7 @@ export const distributedCache: Design = {
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
-        load: { shardB: 45, loader: 30, db: 20 },
+        load: { shardB: 45, loader: 30, db: 50 },
       },
       {
         title: 'Load and fill with a jittered TTL',
@@ -255,7 +279,7 @@ export const distributedCache: Design = {
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
-        load: { loader: 30, db: 25 },
+        load: { loader: 30, db: 50 },
       },
       {
         title: 'Writes delete, they do not update',
@@ -276,7 +300,7 @@ export const distributedCache: Design = {
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
-        load: { app: 35, db: 30, shardB: 35 },
+        load: { app: 35, db: 55, shardB: 35 },
       },
       {
         title: 'A change stream catches every writer',
@@ -297,12 +321,12 @@ export const distributedCache: Design = {
           errorRate: '0.1%',
           healthy: '4 / 4',
         },
-        load: { db: 30, changes: 25, shardC: 30 },
+        load: { db: 55, changes: 25, shardC: 30 },
       },
       {
         title: 'Evict when memory is full',
         narration:
-          'Each shard has a fixed memory budget. When it fills up, the least recently used entries are evicted first.',
+          'Each shard has a fixed memory budget. When it fills up, the least recently used entries are evicted first. The policy is allkeys-lru, set explicitly because the ElastiCache default is volatile-lru; it samples a few keys and evicts the least recently used of the sample, so it approximates LRU.',
         tradeoff:
           'LRU is simple and fits most read patterns. LFU keeps steadily popular keys better but adapts slower when popularity shifts. Watching the eviction rate tells you when the cache is simply too small.',
         nodes: ['shardA', 'shardB', 'shardC'],
@@ -320,7 +344,7 @@ export const distributedCache: Design = {
       {
         title: 'When a shard dies',
         narration:
-          'If a primary fails, its replica is promoted. If the whole shard is lost, its keys move to the neighbors on the ring and start cold. Single flight collapses the reads of a hot key into about one load, and a cap on concurrent loads lets about 4K loads a second through. Reads over the cap fail fast, so the database is not flooded. A node that comes back always rejoins empty, because its old entries missed every delete sent while it was away.',
+          'If a primary fails, its replica is promoted. If the whole shard is lost, its keys move to the neighbors on the ring and start cold. Single flight collapses the reads of a hot key into about one load, and a cap on loads per second lets about 4K of them through. Reads over the cap fail fast, so the database is not flooded. A node that comes back always rejoins empty, because its old entries missed every delete sent while it was away.',
         tradeoff:
           'Replicas double the memory bill in exchange for fast failover. Without them, losing a node still loses no data, but its reads miss: the database takes loads up to the cap and the rest fail fast until the keys warm up again.',
         nodes: ['ring', 'shardA', 'shardC', 'loader'],
@@ -334,7 +358,7 @@ export const distributedCache: Design = {
           healthy: '3 / 4',
           alerts: ['p95Latency', 'errorRate', 'healthy'],
         },
-        load: { shardA: 70, shardC: 75, loader: 50, db: 55 },
+        load: { shardA: 70, shardC: 75, loader: 50, db: 90 },
         traffic: [
           { edge: ['ring', 'shardB'], kind: 'failed' },
           { edge: ['ring', 'shardA'], kind: 'health' },
@@ -706,7 +730,7 @@ export const distributedCache: Design = {
           from: 'app',
           to: 'primary',
           label: 'GET → timeout',
-          note: 'A timeout is treated as a miss, so the read is slower, not wrong. The lock lives on the shard that is down, so in-process single flight and the cap on concurrent loads are what protect the database here.',
+          note: 'A timeout is treated as a miss, so the read is slower, not wrong. The lock lives on the shard that is down, so in-process single flight and the cap on loads per second are what protect the database here.',
         },
         {
           from: 'replica',
@@ -772,7 +796,7 @@ export const distributedCache: Design = {
         },
       ],
       choice:
-        'A short-lived local cache for keys detected as hot, and copies across shards only for the rare key that still overloads one node. Detection runs in each client: it samples its reads into a small top-K counter over a sliding window of a few seconds, with K around 1,000, and the keys in that top K are promoted to the local cache until they cool down. The hot shard alarm, one shard’s CPU far above the others, is the server-side signal that detection is missing something.',
+        'A short-lived local cache for keys detected as hot, and copies across shards only for the rare key that still overloads one node. Detection runs in each client: it samples its reads into a small top-K counter over a sliding window of a few seconds, with K around 100. A server sees only a couple of thousand reads in that window, so a larger K would admit nearly every key. Only the keys in that top K that were seen several times in the window are promoted to the local cache, which is bounded at about 1,000 entries, and they stay until they cool down. The hot shard alarm, one shard’s CPU far above the others, is the server-side signal that detection is missing something.',
     },
     {
       question: 'How do we avoid caching a stale value after a delete?',
@@ -816,7 +840,7 @@ export const distributedCache: Design = {
         },
       ],
       choice:
-        'Negative entries: a missing row is cached as a "not found" marker with a TTL of about 30 seconds. An insert deletes the key like any write, and the change stream catches inserts from other writers, so a new row shows up within a second. A Bloom filter is added only for key spaces that are enumerable and under attack, together with rate limits per client.',
+        'Negative entries: a missing row is cached as a "not found" marker with a TTL of about 30 seconds. An insert deletes the key like any write, and the change stream catches inserts from other writers, so a new row normally shows up within a second. A marker has no version, so one filled late by a read that raced the insert is bounded by its 30 seconds. A Bloom filter is added only for key spaces that are enumerable and under attack, together with rate limits per client.',
     },
     {
       question: 'How long should each kind of data live?',
@@ -838,7 +862,7 @@ export const distributedCache: Design = {
         },
       ],
       choice:
-        'A TTL per key family, all with jitter: permissions and prices about 1 minute and versioned, user profiles about 10 minutes, catalog and reference data about an hour, "not found" markers about 30 seconds, and the local cache a few seconds. The TTL is the bound when invalidation fails, so the families where a stale read hurts get the shortest one.',
+        'A TTL per key family, all with jitter: permissions and prices about 1 minute and versioned, user profiles about 10 minutes, catalog and reference data about 12 hours, "not found" markers about 30 seconds, and the local cache a few seconds. The TTL is the bound when invalidation fails, so the families where a stale read hurts get the shortest one. The catalog gets the longest because it holds almost all the entries: a long life is what keeps them resident at a low rate of fills (see the capacity section).',
     },
     {
       question: 'How do we add a shard without downtime?',
@@ -863,7 +887,7 @@ export const distributedCache: Design = {
         {
           name: 'Cache them as they are',
           pros: 'No extra code.',
-          cons: 'A 1 MB value takes a thousand times the bandwidth and memory of a typical entry, and a single-threaded node is blocked while it sends it.',
+          cons: 'A 1 MB value takes a thousand times the bandwidth and memory of a typical entry, and a node of this size, which runs commands on one thread, is blocked while it sends it.',
         },
         {
           name: 'Compress above a threshold',
@@ -899,7 +923,7 @@ export const distributedCache: Design = {
         },
       ],
       choice:
-        'Preload, then shift traffic in steps. The keys to load are sampled from the old cluster with SCAN, not taken from the clients’ hot lists, which only name keys the servers already answer locally. A loader fills them from the database under the same cap on concurrent loads. With no old cluster to sample, the stepped shift and the cap are what is left. Then traffic moves to the new cluster in steps, 1%, 10%, 50%, 100%, and each step waits until the new cluster’s hit ratio is close to the old one’s.',
+        'Preload, then shift traffic in steps. The keys to load are sampled from the old cluster with SCAN, not taken from the clients’ hot lists, which only name keys the servers already answer locally. A loader fills them from the database under the same cap on loads per second. With no old cluster to sample, the stepped shift and the cap are what is left. Then traffic moves to the new cluster in steps, 1%, 10%, 50%, 100%, and each step waits until the new cluster’s hit ratio is close to the old one’s.',
     },
     {
       question: 'What about several regions?',
@@ -929,7 +953,7 @@ export const distributedCache: Design = {
         {
           name: 'Memcached',
           pros: 'Simple, multithreaded and very fast for plain get and set.',
-          cons: 'No replication, no scripts for an atomic compare-and-set, and every node restart is a cold shard.',
+          cons: 'No replication, so every node restart or failure is a cold shard. Its cas command is an optimistic check on a token, so a versioned fill costs a read, a compare in the client and a retry, where a script does it in one step on the node.',
         },
         {
           name: 'Redis or Valkey, self-managed',
@@ -943,7 +967,7 @@ export const distributedCache: Design = {
         },
       ],
       choice:
-        'Managed Redis or Valkey in cluster mode. Replicas give the failover the design relies on, a script compares versions atomically on the node, and the team does not run a cache fleet. Memcached is a fair choice for a cache that needs neither replicas nor versioned fills.',
+        'Managed Redis or Valkey in cluster mode. Replicas give the failover the design relies on, a script compares versions atomically on the node, and the team does not run a cache fleet. Memcached is a fair choice for a cache that does not need replicas and can afford the extra round trip for versioned fills.',
     },
     {
       question: 'Who can reach the cache?',
@@ -980,7 +1004,7 @@ export const distributedCache: Design = {
       {
         property: 'Invalidation delivery',
         promise:
-          'At least once, made harmless by the row version. The change stream consumer commits its position only after the delete succeeded or, after 3 failed tries on an unreachable shard, or none once that shard is marked down, was handed to the replayer in an acknowledged record on a replay topic, so a change is not skipped while it is still within the retention of the stream; a repeated delete or tombstone for the same version changes nothing.',
+          'At least once, made harmless by the row version. The change stream consumer commits its position only after the delete succeeded or was handed to the replayer in an acknowledged record on a replay topic. A delete is handed over after 3 failed tries on an unreachable shard, and without retrying once that shard is marked down. So a change is not skipped while it is still within the retention of the stream, and a repeated delete or tombstone for the same version changes nothing.',
       },
       {
         property: 'Fill ordering',
@@ -990,12 +1014,12 @@ export const distributedCache: Design = {
       {
         property: 'Availability',
         promise:
-          'A cache failure makes reads slower, not wrong, except for the failover window listed below. A timeout or a dead shard is treated as a miss, and single flight plus a cap on concurrent loads keeps the misses from overloading the database. When a shard or the whole cluster is cold, that cap fails a share of the reads fast on purpose.',
+          'A cache failure makes reads slower, not wrong, except for the failover window listed below. A timeout or a dead shard is treated as a miss, and single flight plus a cap on loads per second keeps the misses from overloading the database. When a shard or the whole cluster is cold, that cap fails a share of the reads fast on purpose.',
       },
     ],
     assumes: [
       'The database is the source of truth and gives every row a version that only grows, exposed to the loader and in the change stream.',
-      'The change stream contains every committed write, in commit order per row, and is retained longer than the longest consumer outage that should be repaired by replay.',
+      'The change stream contains every committed write, in commit order per row, and is retained longer than the longest consumer outage that should be repaired by replay: days here, which also covers the longest entry lifetime of 12 hours.',
       'A tombstone lives 60 seconds and a load has a deadline of 2 seconds, so a fill that started before a write normally arrives while the tombstone is still there.',
       'Every entry has a TTL. No key is cached forever.',
       'Clients share a ring that converges within seconds after a change in membership.',
@@ -1022,11 +1046,11 @@ export const distributedCache: Design = {
     {
       scenario: 'A whole shard is lost, and later comes back.',
       impact:
-        'A quarter of the keys move to the neighbors and start cold, so about a quarter of the reads that reach the shards, 10K a second, miss at first. Three shards of 10 GB have no headroom for the 30 GB, so the neighbors also evict until the shard is back. That is far more than the database is allowed to take, so part of those reads fail fast. If the old node only lost its network and returns with its memory intact, it holds entries that missed every delete sent while it was away.',
+        'A quarter of the keys move to the neighbors and start cold, so about a quarter of the reads that reach the shards, 10K a second, miss at first. Three shards of 10 GB have no headroom for the 30 GB, so the neighbors also evict until the shard is back. That is far more than the 4K loads a second the database now tops out at, so part of those reads fail fast. If the old node only lost its network and returns with its memory intact, it holds entries that missed every delete sent while it was away.',
       detection:
-        'Healthy shards 3 / 4, a drop in hit ratio, a rise in loads per second and in load-queue wait time.',
+        'Healthy shards 3 / 4, a drop in hit ratio, a rise in loads per second and in reads shed at the cap.',
       recovery:
-        'Single flight keeps it to about one load per key and the cap on concurrent loads holds the database at about 4K loads a second. Reads over the cap fail fast, about 5% of all reads in the first seconds. Hot keys are warm again within seconds, the long tail within minutes. A node always rejoins the ring empty: it is flushed first, then given its range back, which causes a second, smaller round of misses.',
+        'Single flight keeps it to about one load per key and the cap on loads per second holds the database at about 4K. Reads over the cap fail fast, about 5% of all reads in the first seconds. Hot keys are warm again within seconds, the long tail within minutes. A node always rejoins the ring empty: it is flushed first, then given its range back, which causes a second, smaller round of misses.',
     },
     {
       scenario: 'The application commits a write and crashes before deleting the cached key.',
@@ -1053,16 +1077,16 @@ export const distributedCache: Design = {
       detection:
         'The invalidator’s own commit-to-apply delay, where missing data pages; MSK EstimatedMaxTimeLag for its consumer group, an estimate in seconds that the broker publishes, so it does not depend on the consumer being alive; Aurora OldestReplicationSlotLag when it is the connector that stalled.',
       recovery:
-        'The consumer resumes from its committed position and replays; duplicates are harmless. If the lag is longer than the longest TTL, it can skip back by the longest entry lifetime, one hour plus its jitter and the 2-second load deadline: any entry still in the cache was filled after the older changes were committed, as long as loads read an up-to-date copy of the row.',
+        'The consumer resumes from its committed position and replays; duplicates are harmless. If the lag is longer than the longest TTL, it can skip ahead and resume one longest entry lifetime before now, 12 hours plus its jitter and the 2-second load deadline: any entry still in the cache was filled after the older changes were committed, as long as loads read an up-to-date copy of the row. The change topic is retained for days, so those 12 hours are still there.',
     },
     {
       scenario: 'The cluster starts cold: a full restart, a bad flush or a new empty cluster.',
       impact:
         'Misses are spread over millions of distinct keys, so single flight only helps for the hot ones. The local caches still answer a fifth of the reads, so the database would see about 40K of the 50K reads per second that overloaded it before the cache existed.',
       detection:
-        'Hit ratio near zero, the load queue at its cap, database connections and CPU saturated.',
+        'Hit ratio near zero, loads per second at the cap and reads shed, database connections and CPU saturated.',
       recovery:
-        'The cap on concurrent loads lets about 4K loads a second through and sheds the rest: those reads fail fast instead of piling up on the database. Traffic is shifted to the cold cluster in steps, or shards are restarted one at a time, so only a fraction of the keys is cold at any moment. The cluster ends warm with no repair needed.',
+        'The cap on loads per second lets about 4K through and sheds the rest: those reads fail fast instead of piling up on the database. Traffic is shifted to the cold cluster in steps, or shards are restarted one at a time, so only a fraction of the keys is cold at any moment. The cluster ends warm with no repair needed.',
     },
     {
       scenario:
@@ -1074,12 +1098,30 @@ export const distributedCache: Design = {
       recovery:
         'Repeated IDs become hits through the "not found" markers. For a scan of random IDs, rate limits per client cut the source, and a Bloom filter of existing IDs rejects the rest before the database. Nothing is stale afterwards; markers expire in seconds.',
     },
+    {
+      scenario: 'The database is slow or down.',
+      impact:
+        'Hits keep answering, each entry until its own TTL: the catalog for hours, prices and permissions for a minute. A miss cannot be loaded, so it fails at the 2-second load deadline, and the share of failed reads grows as entries expire. Writes fail too, which is the database’s outage, not the cache’s.',
+      detection:
+        'Loads failing or ending at their deadline, the client-side latency and error rate of misses, and Aurora CPUUtilization and DatabaseConnections.',
+      recovery:
+        'Nothing in the cache needs repair. No expired entry is served past its TTL, so the staleness bound holds through the outage. When the database is back, the keys that expired meanwhile are missing like a partly cold cluster: the cap on loads per second admits about 4K and sheds the rest while they refill.',
+    },
+    {
+      scenario: 'A key holds a value built from several rows, and one of those rows changes.',
+      impact:
+        'The delete for that row’s own key leaves the derived key in place, so it serves the old combination. No single row version orders its fills, so a versioned fill cannot protect it.',
+      detection:
+        'The sampled comparison of cached values against the database, reported as a stale-hit rate per key family.',
+      recovery:
+        'Each derived family declares the tables it is built from, and the application and the invalidator delete the derived key on a change to any of them. These families are not versioned, so a late fill is bounded only by the TTL, which is kept short for them.',
+    },
   ],
   capacity: {
     assumptions: [
       '1M users and a peak of 50K reads per second, as in the walkthrough; about 50 reads for every write.',
       'The local caches answer about 20% of the reads (the hottest keys). The shared cache hits on 95% of the rest.',
-      '30M cacheable entries of about 1 KB each, counting key, value and per-entry overhead. Default TTL of 10 minutes with jitter; shorter or longer per key family (see the deep dive on TTLs).',
+      '30M cacheable entries of about 1 KB each, counting key, value and per-entry overhead. Almost all are catalog and reference data with a TTL of about 12 hours; about 300K user profiles live 10 minutes and about 30K prices and permissions live 1 minute, all with jitter (see the deep dive on TTLs).',
       'A cache node has about 13 GB of memory, like an ElastiCache cache.r7g.large, of which about 10 GB is the data budget; the rest is reserved for fragmentation, replication buffers and background saves.',
       'An application server handles about 500 requests per second.',
     ],
@@ -1092,7 +1134,12 @@ export const distributedCache: Design = {
       {
         label: 'Database reads after the cache',
         value: '~2K/s (25× fewer)',
-        math: '40K/s × 5% misses = 2K loads/s, against 50K/s before. Each point of hit ratio lost adds 400 loads/s.',
+        math: '40K/s × 5% misses = 2K loads/s, against 50K/s before. The 5% covers every cause of a miss: expired entries, keys deleted by a write and read again, evictions and first reads. Each point of hit ratio lost adds 400 loads/s.',
+      },
+      {
+        label: 'Fills that keep 30M entries resident',
+        value: '~1.7K/s of the 2K',
+        math: 'An entry exists only because a miss filled it, so entries resident = fills per second × mean lifetime, and a lifetime is at most the TTL. Catalog: 29.7M ÷ 43,200 s = 690/s. Profiles: 300K ÷ 600 s = 500/s. Prices and permissions: 30K ÷ 60 s = 500/s. About 1.7K fills/s only replace expired entries, which leaves about 300/s for keys deleted by a write, evictions and first reads. That holds because most of the 1K writes/s change rows whose key is not resident, such as a user’s own orders and activity; a write to a resident key costs one miss, two in a family without versions. With a longest TTL of one hour, 2K fills/s could keep at most 7.2M entries, so the 30 GB needs the long-lived family.',
       },
       {
         label: 'Invalidations',
@@ -1112,15 +1159,15 @@ export const distributedCache: Design = {
       {
         label: 'Misses when a shard is lost',
         value: '~10K/s at first',
-        math: '40K/s ÷ 4 shards = 10K reads/s start cold, on top of the 1.5K/s the other three shards already miss: 11.5K loads/s asked for, about a quarter of the load that used to overload the database. Single flight collapses repeated reads of hot keys to about 6.5K loads/s, the cap admits 4K and the other 2.5K fail fast, 5% of the 50K reads, falling as keys warm up.',
+        math: '40K/s ÷ 4 shards = 10K reads/s start cold, on top of the 1.5K/s the other three shards already miss: 11.5K loads/s asked for, nearly three times the 4K the database now tops out at. Single flight collapses repeated reads of hot keys to about 6.5K loads/s, the cap admits 4K and the other 2.5K fail fast, 5% of the 50K reads, falling as keys warm up.',
       },
     ],
     implications: [
       'Memory sets the shard count, not throughput: each shard is asked for 10K operations a second and could serve several times that. Scaling out is driven by data size and hit ratio.',
-      'The database is sized for about 2K loads per second with headroom up to 4K, which is where the cap on concurrent loads sits, not for 50K. The cap is a rate, not a count of loads in flight: each server admits its share, 40 loads a second with 100 servers, recomputed from the running task count when the fleet scales. That makes the cache part of the capacity plan, so the stampede and cold-start protections are required, not optional.',
+      'The database is sized for about 2K loads per second with headroom up to 4K, which is where the cap on loads per second sits, not for 50K. Once the cache carries the reads, most of the read replicas that strained under 50K a second are removed, which is the saving that pays for the cache; what is left tops out near 4K. The cap is a rate: each server admits its share, 40 loads a second with 100 servers, recomputed from the running task count when the fleet scales, and a read over it fails fast instead of waiting in a queue. That makes the cache part of the capacity plan, so the stampede and cold-start protections are required, not optional.',
       'Hit ratio is the number to watch. Going from 95% to 90% doubles the database reads to the 4K cap, and the latency SLO is missed much earlier, at 93.75%, so the hit ratio SLO is 94% and its alarm warns at 94.5% and pages at 94.2%.',
-      'A lost shard costs about 5% of the reads for a short time (11.5K loads a second asked for, about 6.5K after single flight, 4K admitted). A lost cluster fails most of them (40K asked for). Hence replicas, one-at-a-time restarts and a cap on concurrent loads.',
-      'With 100 application servers, a local cache of about 1,000 entries of 1 KB costs about 1 MB each and removes a fifth of the network calls. It is cheap, and it is also where the few seconds of extra staleness come from.',
+      'A lost shard costs about 5% of the reads for a short time (11.5K loads a second asked for, about 6.5K after single flight, 4K admitted). A lost cluster fails most of them (40K asked for). Hence replicas, one-at-a-time restarts and a cap on loads per second.',
+      'With 100 application servers, a local cache bounded at about 1,000 entries of 1 KB costs at most about 1 MB on each and removes a fifth of the network calls. It is cheap, and it is also where the few seconds of extra staleness come from.',
     ],
   },
   infrastructure: {
@@ -1156,7 +1203,7 @@ export const distributedCache: Design = {
           'SET NX with an expiry and the loader’s token for the load lock, and a Valkey script or function for the versioned SET',
         why: 'The lock key carries the entry’s key as a hash tag, lock:{item:42}, so both hash to the same slot and each command runs atomically on the shard that owns the key. No extra lock service is needed.',
         watch:
-          'Custom: loads per second against the cap, load-queue wait time and loads in flight; fills rejected for an older version.',
+          'Custom: loads per second against the cap, reads shed at the cap and time spent waiting on a load; fills rejected for an older version.',
       },
       {
         part: 'Database',
@@ -1199,7 +1246,7 @@ export const distributedCache: Design = {
       'Each cache node has a baseline network bandwidth and a burst allowance. Large values hit the bandwidth limit before CPU or memory; NetworkBandwidthOutAllowanceExceeded shows it.',
       'ElastiCache reserves part of each node’s memory for background work; on a 13 GB node about 10 GB is the data budget, which is what the capacity plan uses.',
       'Replication is asynchronous, so a failover can lose the last writes, deletes included. A replayer reads the change topic again for the affected slots, from one minute of commit time before the main consumer’s position at the earlier of the failover event and the first skipped delete.',
-      'Cluster mode does not hand the slots of a lost shard to its neighbors, as the generic ring in the walkthrough does. If every node of a shard fails, its slots have no owner until ElastiCache replaces the nodes, and the replacements start empty. The application treats reads for those slots as misses under the load cap, and the invalidator marks the shard as down after 3 failed tries and hands its deletes to the replayer without retrying, which is safe because the replacements start empty. Nothing warms meanwhile and the load lock for those keys lives on the lost shard, so the fail-fast share lasts until the replacement, minutes, not seconds.',
+      'Cluster mode does not hand the slots of a lost shard to its neighbors, as the generic ring in the walkthrough does. If every node of a shard fails, its slots have no owner until ElastiCache replaces the nodes, and the replacements start empty. The application treats reads for those slots as misses under the load cap, and the invalidator marks the shard as down after 3 failed tries and hands its deletes to the replayer without retrying, which is safe because the replacements start empty. The other shards keep answering only with cluster-require-full-coverage set to no in the parameter group, which this design sets. Nothing warms meanwhile and the load lock for those keys lives on the lost shard, so only in-process single flight collapses loads: up to (11.5K − 4K) ÷ 50K = 15% of all reads fail fast, not 5%, and that share lasts until the replacement, minutes, not seconds.',
       'An Aurora logical replication slot keeps WAL until the connector reads it. A stalled connector makes that WAL grow in the cluster’s storage, so OldestReplicationSlotLag has an alarm.',
     ],
   },
@@ -1280,7 +1327,7 @@ export const distributedCache: Design = {
       metric:
         'Loads per second from the loaders’ counter above 3K for 5 minutes, tighter than the 4K SLO, or Aurora CPUUtilization above 70%',
       meaning:
-        'The hit ratio fell, a shard was lost or the cluster went cold; from 4K on, the cap on concurrent loads sheds the excess.',
+        'The hit ratio fell, a shard was lost or the cluster went cold; from 4K on, the cap on loads per second sheds the excess.',
     },
   ],
   evolution: {
