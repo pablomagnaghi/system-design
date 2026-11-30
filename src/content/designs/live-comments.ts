@@ -9,7 +9,7 @@ export const liveComments: Design = {
   minutes: 15,
   requirements: {
     functional: [
-      'Viewers post a comment of up to 200 characters on a live video. A retried post never shows the comment twice.',
+      'Viewers post a comment of up to 200 characters on a live video. A retried post shows the comment one time: the sequencer drops repeats by client comment id for 24 hours.',
       'Everyone watching the video sees new comments in the same per-video order, pushed over a long-lived connection.',
       'A viewer who joins sees the latest comments at once, and a viewer who reconnects continues from the last comment it saw.',
       'Viewers scroll back to older comments, and watch a finished video’s replay with its comments at the moment they were posted.',
@@ -17,14 +17,14 @@ export const liveComments: Design = {
     ],
     nonFunctional: [
       '5 million concurrent viewers at peak over 100,000 live videos; the most watched video has 500,000 viewers.',
-      'At peak 12,000 posts a second arrive and 10,000 are accepted. A user may post 5 comments in each 10-second window on a video, and a video accepts at most 1,000 comments a second; the rest get 429 with a retry time.',
+      'At peak 12,000 posts a second arrive and 10,000 are accepted. A user may post 5 comments in each 10-second window on a video, and a video accepts at most 1,000 comments in each one-second window; the rest get 429 with a retry time.',
       'A post answers 202 only after the comment stream has stored it durably across zones, so an acknowledged comment is stored even if every server crashes the next moment.',
       'Delivery: 99% of shown comments appear on the screens of the viewers connected to the video within 2 seconds of the post, over 28 days.',
-      'Order and gaps: each video has its own sequence. A connected viewer receives every comment shown on the video at least once and in sequence order, or is told the range it skipped, except a video’s last block whose publish failed. A reconnect catches up without a gap when at most 200 shown comments came after its cursor, except on a busy video that its new server has only just started following, where the store read stops at about 100 KB.',
+      'Order and gaps: each video has its own sequence. A connected viewer receives every comment shown on the video at least once and in sequence order, or is told the range it skipped. The one exception is a video’s last block whose publish failed. A reconnect catches up without a gap when at most 200 shown comments came after its cursor. The two exceptions are a busy video that its new server has only just started following, where the store read stops at about 100 KB, and a cursor older than a server memory that was already extended once.',
       'A video shows at most about 10 comments a second. When more arrive, every viewer sees the same sample, and every comment is still stored.',
       'Deletes: 99% disappear from the screens of connected viewers within 5 seconds, over 28 days; a cached replay page can show a deleted comment for up to 5 more minutes.',
       'Comment API: 99.9% of requests answered within 500 ms and without a 5xx, over 28 days.',
-      'Losing one of three Availability Zones keeps posting and delivery inside their objectives; viewers whose connections the lost zone held are reconnected within about 90 seconds.',
+      'Losing one of three Availability Zones keeps posting and delivery inside their 28-day budgets; viewers whose connections the lost zone held are reconnected within about 90 seconds.',
     ],
     outOfScope: [
       'The video stream itself, and starting or ending a broadcast. The streaming service tells this design when a video goes live and when it ends.',
@@ -38,7 +38,7 @@ export const liveComments: Design = {
     {
       name: 'Live video',
       description:
-        'videoId, status (live or ended), startedAt, endedAt. Written by the streaming service; the API keeps a copy in memory for 5 seconds.',
+        'videoId, status (live or ended), startedAt, endedAt. Written by the streaming service; the API keeps a copy in memory for 5 seconds, so a post up to 5 seconds after the end can still be accepted.',
     },
     {
       name: 'Entry',
@@ -48,7 +48,7 @@ export const liveComments: Design = {
     {
       name: 'Block',
       description:
-        'The stored unit: up to 100 consecutive entries of one video, closed at a record boundary so a record’s comments never span two blocks, keyed by videoId and firstSeq, with lastSeq, createdAt, the offset in the video, the stream record numbers it was built from, and a set of its seqs deleted later. About 20 KB at most.',
+        'The stored unit: up to 100 consecutive entries of one video, closed at a record boundary so a record’s comments never span two blocks, keyed by videoId and firstSeq, with lastSeq, createdAt, the offset in the video, the stream record numbers it was built from, the shard of its last record, and a set of its seqs deleted later. About 20 KB at most.',
     },
     {
       name: 'Comment key',
@@ -80,19 +80,25 @@ export const liveComments: Design = {
       method: 'POST',
       path: '/videos/{id}/comments',
       description:
-        'Body: clientCommentId (made by the app when the user taps send), text. Answers 202 {key: authorId:clientCommentId} once the stream holds the comment. A retry uses the same clientCommentId, so the sequencer recognizes it and the comment appears one time. 429 with a retry time when a limit is hit, 403 when the user is banned or the video has ended.',
+        'Body: clientCommentId (made by the app when the user taps send), text. Answers 202 {key: authorId:clientCommentId} once the stream holds the comment. A retry uses the same clientCommentId, so the sequencer recognizes it and the comment appears one time. 429 with a retry time when a limit is hit, 403 when the user is banned or the video has ended, 503 when the stream still throttles the record after 2 retries.',
     },
     {
       method: 'DELETE',
       path: '/videos/{id}/comments/{seq}',
       description:
-        'A moderator removes any comment. The author uses /videos/{id}/comments/key/{clientCommentId}, within the 24 hours its comment key is kept. Both append a delete to the stream and answer 202; repeating it changes nothing.',
+        'A moderator removes any comment by its seq. Appends a delete to the stream and answers 202; a repeated delete removes nothing more.',
+    },
+    {
+      method: 'DELETE',
+      path: '/videos/{id}/comments/key/{clientCommentId}',
+      description:
+        'The author removes their own comment by the clientCommentId it was posted with, within the 24 hours its comment key is kept. Appends a delete to the stream and answers 202; a repeated delete removes nothing more.',
     },
     {
       method: 'GET',
       path: '/videos/{id}/stream',
       description:
-        'A server-sent events stream of the video’s entries, through the socket load balancer. With Last-Event-ID it continues after that seq; without it, it starts with the newest 50 shown comments, or with what about 100 KB of blocks hold when the server has only just started following a busy video, about 5 on the busiest.',
+        'A server-sent events stream of the video’s entries, through the socket load balancer. With Last-Event-ID it continues after that seq; without it, it starts with the newest 50 shown comments, or with what about 100 KB of blocks hold when the server has only just started following a busy video, about 5 on the busiest, or with what the server’s memory holds after its second store read of the video. Answers 503 with a Retry-After of 1 to 5 seconds while the server is at its 250 new connections a second.',
     },
     {
       method: 'GET',
@@ -199,9 +205,9 @@ export const liveComments: Design = {
       {
         title: 'Post with a client comment id',
         narration:
-          'Ana taps send. The app makes a clientCommentId, c-7f3, and posts the text with it. The Comment API checks the token, the 200-character limit and that the video is live, then counts the post in the rate counters: at most 5 per user in each 10-second window on the video and 1,000 per video in each second. It reads the ban item for Ana on this video, then holds the comment in its batch for this video for up to 100 ms and appends the batch as one record to the comment stream, partitioned by videoId. Only when the stream answers does Ana get 202. If the answer is lost, the app retries with the same c-7f3, up to 3 times in about 30 seconds.',
+          'Ana taps send. The app makes a clientCommentId, c-7f3, and posts the text with it. The Comment API checks the token, the 200-character limit and that the video is live, then counts the post in the rate counters: at most 5 per user in each 10-second window on the video and 1,000 per video in each second. It reads the ban item for Ana on this video, after the counters, so a flood is refused before it costs a store read and a banned user uses at most their own 5 per window of the video’s 1,000 a second. It then holds the comment in its batch for this video for up to 100 ms and appends the batch as one record to the comment stream, partitioned by videoId. Only when the stream answers does Ana get 202. If the answer is lost, the app retries with the same c-7f3, up to 3 times in about 30 seconds.',
         tradeoff:
-          'Acknowledging after a write to a database would put the busiest video’s 1,000 comments a second on one partition and one counter. The stream is the durable step instead: it stores the record across zones before it answers, and ordering happens behind it. The 100 ms batch adds up to 100 ms to a post and keeps the busiest video at about 10 records a second per API task, far under a shard’s 1,000. A retry may append the comment a second time; the sequencer, not the API, recognizes it, because only the sequencer sees the video’s records in order.',
+          'Acknowledging after a write to a database would put the busiest video’s 1,000 comments a second on one partition and one counter. The stream is the durable step instead: it stores the record across zones before it answers, and ordering happens behind it. The 100 ms batch adds up to 100 ms to a post and keeps the busiest video under 10 records a second per API task, about 340 a second over the 36 tasks, a third of a shard’s 1,000. A retry may append the comment a second time; the sequencer, not the API, recognizes it, because only the sequencer sees the video’s records in order.',
         nodes: ['poster', 'api', 'limits', 'stream'],
         travel: [
           ['poster', 'api', 'post'],
@@ -225,7 +231,7 @@ export const liveComments: Design = {
         narration:
           'A sequencer function reads each of the 48 stream shards in order, one batch at a time per shard, so every video, whose records all sit on one shard, has exactly one writer. For each video in the batch it reads the newest block with a strongly consistent query, skips records that block already includes, and puts a comment key for each comment, recording only its source record, under a condition that the key does not exist or came from this same record. A key that exists from another record is Ana’s retry: that copy is dropped. Only then do the kept comments get the next seqs and become one block, written under a condition that no block with that firstSeq exists; once it is stored, each kept key gets its seq through an update conditioned on the same source, and a crash before that is repaired when the batch is retried.',
         tradeoff:
-          'A counter per video would make the busiest video’s every comment a write to one item. One writer per shard and one block per video per batch turn about 1,000 comments a second into about 10 block writes of 20 KB, 200 write units a second on the video’s partition. The cost is two key writes per comment, the dedupe put and the seq, and a newest-block read per batch. The conditional put is the fence: if two invocations ever race on one video, only one block gets that firstSeq and the other rereads.',
+          'A counter per video would make the busiest video’s every comment a write to one item. One writer per shard and one block per video per batch, or one per 100 entries when a batch holds more, turn about 1,000 comments a second into about 10 block writes of 20 KB, 200 write units a second on the video’s partition. The cost is two key writes per comment, the dedupe put and the seq, and a newest-block read per batch. The conditional put is the fence: if two invocations ever race on one video, only one block gets that firstSeq and the other rereads.',
         nodes: ['stream', 'sequencer', 'store'],
         travel: [
           ['stream', 'sequencer'],
@@ -246,7 +252,7 @@ export const liveComments: Design = {
       {
         title: 'Publish each block on the video’s channel',
         narration:
-          'After the block is stored, the sequencer publishes it on the video’s channel, c:{v42}, on a sharded pub/sub cluster: firstSeq, lastSeq and the shown entries. Pub/sub keeps nothing and delivers at most once. If the sequencer crashes after the put and before the publish, the stream hands the batch to it again, the records are found already in a block, and that block is published again. A publish that fails twice and once more on a fresh connection is counted and skipped: the block is stored, and the servers repair the missing range from the store.',
+          'After the block is stored, the sequencer publishes it on the video’s channel, c:{v42}, on a sharded pub/sub cluster: firstSeq, lastSeq and the shown entries. Pub/sub keeps nothing and delivers at most once. If the sequencer crashes after the put and before the publish, the stream hands the batch to it again, the records are found already in a block, and the newest block is published again; if the batch had written several for the video, servers repair the earlier ones by seq. A publish that fails twice and once more on a fresh connection is counted and skipped: the block is stored, and the servers repair the missing range from the store when the video’s next message shows the gap.',
         tradeoff:
           'A durable log per video would let servers replay, at the cost of a second store for data that is already in the comment store. Fire-and-forget publishing is cheap, and every message carries its seq range, so a server that misses one sees the hole in the next and reads it from the store. Publishing only after the store write means a viewer never sees a comment that is not stored; the price is that live delivery waits for the write.',
         nodes: ['sequencer', 'pubsub', 'store'],
@@ -278,7 +284,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '800 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           custom: [
             { label: 'Per server', value: '13.9K conns' },
             { label: 'Deliveries', value: '1.5M/s' },
@@ -289,9 +295,9 @@ export const liveComments: Design = {
       {
         title: 'Check every seq, repair every gap',
         narration:
-          'A server keeps, for each subscribed video, the last seq it applied. A message that starts right after it is applied; one that overlaps is a republish and its old part is dropped; one that starts later reveals a gap, and the server reads the missing range from the store after a random 0 to 2 seconds, eventually consistent, newest first and at most about 100 KB, holding later messages until it is in, then forwards all in order; an older remainder becomes a skip event. A read has a 1-second limit and 2 tries; if both fail, the server sends its viewers a skip event naming the range and moves on. A server whose subscriber connection drops reads, for each video on that shard, what came after its last seq, under the same 100 KB bound, eventually consistent and spread over 60 seconds; a gap on a video still waiting for its resync is not read on its own, and the server holds that video’s new messages until the resync reads the whole range.',
+          'A server keeps, for each subscribed video, the last seq it applied. A message that starts right after it is applied; one that overlaps is a republish and its old part is dropped. One that starts later reveals a gap. The server then reads the missing range from the store after a random 0 to 2 seconds, eventually consistent, newest first and at most about 100 KB, and holds later messages until it is in. Then it forwards all in order, and an older remainder becomes a skip event. A read has a 1-second limit and 2 tries; if both fail, the server sends its viewers a skip event naming the range and moves on. A server whose subscriber connection drops reads, for each video on that shard, what came after its last seq, under the same 100 KB bound, eventually consistent and spread over 60 seconds. A gap on a video still waiting for its resync is not read on its own: the server holds that video’s new messages until the resync reads the whole range.',
         tradeoff:
-          'Trusting pub/sub order alone would show a lost message as nothing at all. Contiguous seqs make every loss visible to the one server that has to repair it, so a gap costs one read per server, not one per viewer. The cost is a hold of a second or two on the video while the read runs, and a skip event when even the store cannot answer.',
+          'Trusting pub/sub order alone would show a lost message as nothing at all. Contiguous seqs make every loss visible to the one server that has to repair it, so a gap costs one read per server, not one per viewer. On the busiest video a full 100 KB read by all 360 servers inside the 2 seconds is 360 × 12.5 ÷ 2 ≈ 2,250 read units a second, 75% of the partition’s 3,000. The cost is a hold of a second or two on the video while the read runs, and a skip event when even the store cannot answer.',
         nodes: ['pubsub', 'servers', 'store', 'viewers'],
         travel: [
           ['pubsub', 'servers', 'sub'],
@@ -303,7 +309,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '800 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           custom: [{ label: 'Gap repairs', value: 'under 1/s' }],
         },
         load: { pubsub: 47, servers: 56, store: 55 },
@@ -311,7 +317,7 @@ export const liveComments: Design = {
       {
         title: 'A crowd joins at once',
         narration:
-          'In this first version, every join reads the newest 50 shown comments from the store. The most watched video starts and 500,000 viewers join in 5 minutes, about 1,667 joins a second. Nothing is sampled yet, so the newest 50 comments sit in about one block of 20 KB, 5 read units for a strongly consistent read: some 8,300 read units a second on one partition, against 3,000. Joins time out, and the sequencer’s own newest-block read on that partition is throttled with them, so the stream shard that carries the video, and the 2,000 other videos on it, stops.',
+          'In this first version, every join reads the newest 50 shown comments from the store. The most watched video starts and 500,000 viewers join in 5 minutes, about 1,667 joins a second. Nothing is sampled yet, so the newest 50 comments sit in about one block of 20 KB, 5 read units for a strongly consistent read: some 8,300 read units a second on one partition, against 3,000. Joins time out, and the sequencer’s own newest-block read on that partition is throttled with them, so the stream shard that carries the video, and the 2,000 other videos on it, stops. Posts are still acknowledged, but that shard carries about 12% of all comments, so the p95 from post to screen grows for as long as the joins last.',
         tradeoff:
           'More partitions do not help: every one of those reads targets the same video. Thousands of viewers ask for the same 50 comments, which the servers already receive as they are published.',
         nodes: ['viewers', 'servers', 'store', 'sequencer'],
@@ -323,10 +329,13 @@ export const liveComments: Design = {
         metrics: {
           users: '5M',
           requestsPerSecond: '10K',
-          p95Latency: '6 s',
-          errorRate: '4%',
-          alerts: ['p95Latency', 'errorRate'],
-          custom: [{ label: 'One partition', value: '8.3K RCU/s', alert: true }],
+          p95Latency: '> 1 min',
+          errorRate: '0.02%',
+          alerts: ['p95Latency'],
+          custom: [
+            { label: 'One partition', value: '8.3K RCU/s', alert: true },
+            { label: 'Stalled shards', value: '1 of 48', alert: true },
+          ],
         },
         load: { servers: 56, store: 100 },
         traffic: [
@@ -337,7 +346,7 @@ export const liveComments: Design = {
       {
         title: 'Join from the server’s memory',
         narration:
-          'Now each server keeps the last 200 shown entries of every video it subscribes to, with deletes applied. A viewer who joins a video the server already follows gets the newest 50 from that memory and then the live stream. A catch-up whose cursor is older than the oldest entry in memory falls back to the store. Only the first viewer of a video on a server makes the server subscribe and read the store once, newest first, stopping at 50 shown entries or about 100 KB, merging whatever arrived on the channel meanwhile. The most watched video now costs 360 reads in all, one per server.',
+          'Now each server keeps the last 200 shown entries of every video it subscribes to, with deletes applied. A viewer who joins a video the server already follows gets the newest 50 from that memory and then the live stream. A catch-up whose cursor is older than a memory that holds its 200 entries gets a skip event for the older range and the newest 200 from memory, with no store read; the app can load the skipped range as history. Only the first viewer of a video on a server makes the server subscribe and read the store once, newest first, stopping at 50 shown entries or about 100 KB, merging whatever arrived on the channel meanwhile. When that first viewer is a reconnect, the read stops at its cursor instead. Either way the server notes the seq its memory is complete from; the first later viewer who needs older entries, a join short of 50 or a catch-up with an older cursor, makes the server read once more, and that second read is the last: after it, a viewer who needs still older entries gets what the memory holds, with a skip event for a catch-up. The most watched video’s join storm now costs 360 reads in all, one per server.',
         tradeoff:
           'A separate cache of recent comments would be another cluster to fill and keep in step with every comment. The servers already receive every shown entry, so the memory costs about 200 MB per server for its 5,000 videos and needs no invalidation. Reads that remain are for small videos, about 1,200 a second, each up to about 15 KB.',
         nodes: ['servers', 'store', 'viewers'],
@@ -350,7 +359,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '800 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           custom: [
             { label: 'Join reads', value: '1.2K/s' },
             { label: 'Hot video reads', value: '360' },
@@ -375,7 +384,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '20 s',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           alerts: ['p95Latency'],
           custom: [
             { label: 'To each phone', value: '1,000/s', alert: true },
@@ -405,7 +414,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '800 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           custom: [
             { label: 'Shown per video', value: '≤ 10/s' },
             { label: 'Hot channel out', value: '12 Mbps' },
@@ -434,7 +443,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '800 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           custom: [
             { label: 'Delete to screens', value: 'p95 1 s' },
             { label: 'Cached replays', value: '≤ 5 min' },
@@ -445,7 +454,7 @@ export const liveComments: Design = {
       {
         title: 'A server dies, then a zone',
         narration:
-          'A connection server dies. Its 13,900 viewers see the connection close, or 35 seconds without a heartbeat, and reconnect after a random 1 to 5 seconds with their Last-Event-ID. Each lands on another server, which answers from its memory if it follows the video and from one store read if not. The pub/sub cluster drops the dead server’s subscriptions with its connection. Then a whole zone goes: 120 of 360 servers and the load balancer’s node in that zone. TLS ends at the node and cross-zone balancing spreads each node’s connections over all zones, so about 5 in 9 viewers, 2.78 million, lose theirs: those on the lost node and those whose server was in the lost zone. Some notice at once, the rest after 35 seconds without a heartbeat, and the lost node’s address leaves DNS. The 240 servers left admit 250 new connections a second each, so all are back within about 90 seconds, at 20,800 connections each.',
+          'A connection server dies. Its 13,900 viewers see the connection close, or 35 seconds without a heartbeat, and reconnect after a random 1 to 5 seconds with their Last-Event-ID. Each lands on another server, which answers from its memory if it follows the video, with a skip event when the cursor is older than its 200 entries, and from one store read if not. The pub/sub cluster drops the dead server’s subscriptions with its connection. Then a whole zone goes: 120 of 360 servers and the load balancer’s node in that zone. TLS ends at the node and cross-zone balancing spreads each node’s connections over all zones, so about 5 in 9 viewers, 2.78 million, lose theirs: those on the lost node and those whose server was in the lost zone. Some notice at once, the rest after 35 seconds without a heartbeat, and the lost node’s address leaves DNS. The 240 servers left admit 250 new connections a second each, so all are back within about 90 seconds, at 20,800 connections each; the latency and error figures of this step are those after the reconnect.',
         tradeoff:
           '360 servers where 200 would hold the peak are the price of losing a zone without turning viewers away. Admission control turns the reconnect storm into a wait of up to about a minute and a half instead of servers falling over. The catch-up reads it causes, about 17,400 a second for small videos, plus the resync reads for the pub/sub shards that fail over with the zone, bring the store to about 51,000 read units a second, 86% of its warmed 60,000.',
         nodes: ['servers', 'viewers', 'store', 'pubsub'],
@@ -458,7 +467,7 @@ export const liveComments: Design = {
           users: '5M',
           requestsPerSecond: '10K',
           p95Latency: '850 ms',
-          errorRate: '0.1%',
+          errorRate: '0.02%',
           healthy: '240 / 360',
           alerts: ['healthy'],
           custom: [
@@ -491,7 +500,7 @@ export const liveComments: Design = {
           from: 'app',
           to: 'nlb',
           label: 'GET /videos/v77/stream, Accept: text/event-stream',
-          note: 'With a short-lived token. TLS ends at the load balancer, which spreads connections over all 360 servers with cross-zone balancing on.',
+          note: 'With a short-lived token, sent as a cookie from a browser, whose EventSource cannot set an Authorization header. The TLS listener’s ALPN policy prefers HTTP/2, so a browser’s limit of 6 HTTP/1.1 connections per host does not cap open tabs. TLS ends at the load balancer, which spreads connections over all 360 servers with cross-zone balancing on.',
         },
         {
           from: 'nlb',
@@ -649,7 +658,7 @@ export const liveComments: Design = {
           from: 'seq',
           to: 'seq',
           label: 'crash before the publish: the same batch again',
-          note: 'The newest block now covers r…917, so every v42 record is skipped as stored, and the sequencer republishes the block that holds them and puts its minute index item again, which its condition makes harmless. Servers that already had the message drop the repeat by seq.',
+          note: 'The newest block now covers r…917, so every v42 record is skipped as stored, and the sequencer republishes that newest block and puts its minute index item again, which its condition makes harmless. Servers that already had the message drop the repeat by seq. Had the batch written several blocks for v42, only the newest is republished and servers read the earlier ones from the store as a gap.',
         },
       ],
     },
@@ -704,7 +713,7 @@ export const liveComments: Design = {
           from: 'pubsub',
           to: 'server',
           label: 'message 331..331',
-          note: 'Follows 330, so it is applied and flushed. A server that already followed v77 would have answered the catch-up from its memory of 200 entries, and gone to the store only if 311 were older than its oldest entry.',
+          note: 'Follows 330, so it is applied and flushed. A server that already followed v77 would have answered the catch-up from its memory of 200 entries; had 311 been older than a memory holding its 200 entries, it would have sent a skip event and the newest 200 from memory, without reading the store, and for a shorter memory it would have read the store once more, the last time for v77. This server now notes that its memory of v77 is complete from 312.',
           style: 'async',
         },
       ],
@@ -787,13 +796,13 @@ export const liveComments: Design = {
           from: 'api',
           to: 'stream',
           label: 'DELETE /videos/v42/comments/88412 → PutRecord {delete 88,412, requestedAt}',
-          note: 'The API checks that the caller moderates v42; an author’s delete names the clientCommentId instead, which the sequencer turns into a seq through the comment key, whose seq is set once its block is stored and which is kept 24 hours, and applies only if the entry at that seq has the same authorId and clientCommentId. Same partition key, so it follows every v42 comment. 202 to the moderator.',
+          note: 'The API checks that the caller moderates v42; an author’s delete names the clientCommentId instead, which the sequencer turns into a seq through the comment key, whose seq is set once its block is stored and which is kept 24 hours, and applies only if the entry at that seq has the same authorId and clientCommentId. A delete whose comment is in the same batch finds its seq among the entries the sequencer has just numbered, and the block is written with that seq already marked. Same partition key, so it follows every v42 comment. 202 to the moderator.',
         },
         {
           from: 'stream',
           to: 'seq',
           label: 'the delete record, in v42’s order',
-          note: 'Behind the comments already on the shard, so the comment it removes is already stored.',
+          note: 'Behind the comments already on the shard, so the comment it removes is already stored, or is earlier in the same batch.',
           style: 'async',
         },
         {
@@ -869,13 +878,13 @@ export const liveComments: Design = {
           from: 'other',
           to: 'pubsub',
           label: 'SSUBSCRIBE for videos a server did not follow',
-          note: 'Busy videos are followed by every server already and are answered from memory.',
+          note: 'Busy videos are followed by every server already and are answered from memory, with a skip event when the cursor is older than its 200 entries.',
         },
         {
           from: 'other',
           to: 'store',
           label: 'catch-up reads for small videos',
-          note: 'One read per server and video, after each cursor. Viewers see the comments they missed during the move, none twice.',
+          note: 'One read per server and video, after the first cursor, and at most one more for the first viewer who needs older entries. Viewers see the comments they missed during the move, none twice.',
         },
       ],
     },
@@ -917,7 +926,7 @@ export const liveComments: Design = {
           from: 'api',
           to: 'comments',
           label: 'Query v42, firstSeq ≥ 61,880, until a block of minute 43',
-          note: 'Eventually consistent, page by page. Only shown entries are returned, marked seqs filtered, so the replay shows what live viewers saw. The busiest minute of the busiest video reads about 12 MB in about 12 pages, once per cache lifetime.',
+          note: 'Eventually consistent, page by page. Only shown entries are returned, marked seqs filtered, so the replay shows what live viewers saw. The busiest minute of the busiest video reads about 12 MB in about 12 pages, about 1,500 read units, once per cache lifetime at each edge cache that misses; that miss takes a second or two, past the API’s 500 ms, and is part of the 0.1% its objective allows.',
         },
         {
           from: 'api',
@@ -1073,7 +1082,7 @@ export const liveComments: Design = {
         },
       ],
       choice:
-        'The cursor. Last-Event-ID is the last seq applied; the server answers from its memory of the newest 200 shown entries if it follows the video and the cursor is not older than that memory, or reads the store newest first until it reaches the cursor, 200 shown entries or about 100 KB. Up to 200 shown entries the catch-up has no gap and no duplicate, except on a busy video the server has only just started following, after a deploy or a replacement, where 100 KB holds about 5 shown entries of the busiest video. Beyond that the server sends a skip event naming the older range and the newest 200, and the app can load the skipped range from history.',
+        'The cursor. Last-Event-ID is the last seq applied. A server that follows the video answers from its memory of the newest 200 shown entries: everything after the cursor when the memory reaches it, and a skip event naming the older range and the newest 200 when the memory holds its 200 and the cursor is older, never a store read per viewer. Only a server that does not follow the video yet reads the store, once per server and video, newest first until it reaches the cursor, 200 shown entries or about 100 KB; viewers who arrive for that video meanwhile wait for that one read. The server notes the seq its memory is complete from. When the first read stopped at a cursor or at a join’s 50 entries, the first later viewer who needs older entries, a join short of 50 or a catch-up with an older cursor, makes the server read once more under the same bounds; after that second read, or when the first one stopped at 200 shown entries or at 100 KB, an older cursor gets the skip event and what the memory holds, and a join gets what the memory holds even when that is fewer than 50. Up to 200 shown entries the catch-up has no gap and no duplicate, with two exceptions: a busy video the server has only just started following, after a deploy or a replacement, where 100 KB holds about 5 shown entries of the busiest video, and a cursor older than a server memory that was already extended once. The app can load a skipped range from history. On a video at the sample’s 10 a second, 200 shown entries are 20 seconds, so most viewers who reconnect after a lost zone, 35 seconds or more away, get the skip event and the newest 200.',
     },
     {
       question: 'What happens when a video gets thousands of comments a second?',
@@ -1193,7 +1202,7 @@ export const liveComments: Design = {
       {
         property: 'Posting',
         promise:
-          'A 202 means the comment stream stored the record durably across zones. A retry with the same clientCommentId may append it again; the sequencer keeps one copy and drops the others for 24 hours, the life of the comment key, so a retried post appears one time.',
+          'A 202 means the comment stream stored the record durably across zones. A retry with the same clientCommentId may append it again; the sequencer keeps one copy and drops the others for 24 hours, the life of the comment key, so a retried post appears one time. Two operator events listed below can still store a comment twice: a crash during a split of a stream shard, and a parked record put back on the stream twice.',
       },
       {
         property: 'Storage',
@@ -1213,7 +1222,7 @@ export const liveComments: Design = {
       {
         property: 'Catch-up',
         promise:
-          'A viewer that reconnects with its last seq gets every shown entry after it, deletes included, with no repeat, when at most 200 came after the cursor; otherwise a skip event and the newest 200. The store read stops at about 100 KB, so on a busy video that the new server does not follow yet, as after a deploy or a replacement, the bound is what 100 KB of blocks hold, about 5 shown entries on the busiest video.',
+          'A viewer that reconnects with its last seq gets every shown entry after it, deletes included, with no repeat, when at most 200 came after the cursor, about 20 seconds on a video at the sample’s 10 a second; otherwise a skip event and the newest 200, from the server’s memory and without a store read. Two exceptions inside those 200 also end in a skip event. A server reads the store for a video at most twice, when it starts following it and once more for the first viewer who needs older entries, so a cursor older than a server memory that was already extended once gets a skip event and what the memory holds. And the store read stops at about 100 KB, so on a busy video that the new server does not follow yet, as after a deploy or a replacement, the bound is what 100 KB of blocks hold, about 5 shown entries on the busiest video.',
       },
       {
         property: 'Deletes',
@@ -1223,7 +1232,7 @@ export const liveComments: Design = {
       {
         property: 'Limits',
         promise:
-          'While the rate counters answer, a user posts at most 5 comments in each 10-second window on a video, 10 across a window edge, and a video accepts at most 1,000 a second, 2,000 across an edge. A video shows at most about 10 entries a second: an allowance of 10 a second, carried from block to block, so a block may show none.',
+          'While the rate counters answer, a user posts at most 5 comments in each 10-second window on a video, 10 across a window edge, and a video accepts at most 1,000 a second, 2,000 across an edge. A video shows at most about 10 comments a second: an allowance of 10 a second, carried from block to block, so a block may show none. Delete entries are always shown and are outside that allowance.',
       },
       {
         property: 'Failover',
@@ -1248,12 +1257,13 @@ export const liveComments: Design = {
       'Posting when three videos at their cap land on the same stream shard: the shard would need about 1,220 records a second, so some of their posts get 503 until that shard is split.',
       'Limits during an outage of the rate counters. Posts go through unlimited by user; the shard and the partition still bound a video.',
       'Comments from a record parked as poison until someone replays it, and a delete of a comment that was parked, which finds no key and is counted.',
+      'One copy of a parked record that is put back on the stream twice: both copies carry the same original record number, so both pass the key condition and its comments are stored twice.',
       'An author’s delete by clientCommentId more than 24 hours after the post, when its comment key may be gone: it finds no key and is counted, and a moderator can still delete the comment by seq.',
       'A full backlog for a viewer joining or reconnecting through a server that has only just started following a busy video: that server reads about 100 KB of the newest blocks, about 5 shown entries on the busiest video, and the rest is a skip event or history.',
       'A deleted comment gone from cached replay pages before their 5-minute lifetime ends.',
       'Refusing a post that was checked just before its author’s ban was visible to the read; a moderator deletes it.',
       'Delivery during the loss of a second zone: 120 servers hold at most 3 million connections, so the rest are refused until tasks are added.',
-      'Catching up a reconnect after more than 200 shown entries without a skip; the skipped range is loaded as history on request.',
+      'Catching up a reconnect after more than 200 shown entries without a skip; the skipped range is loaded as history on request. On the top videos 200 shown entries are 20 seconds at 10 a second, so most viewers reconnecting after a lost zone get a skip event and the newest 200. The same holds inside the 200 for a cursor older than a server memory that was already extended once, and a join through such a server can get fewer than 50 comments.',
       'A gap, resync or catch-up longer than about 100 KB of blocks, as on a busy video after a long pub/sub failover: servers read only the newest 100 KB and send the older part as a skip event, so the busiest partition is not flooded by 360 servers at once. After a failover a gap on a video waiting for its resync is held for that resync rather than read at once, so those videos can be up to 60 seconds behind.',
       'Delivery to the 2.78 million viewers whose connections a lost zone held for up to about 90 seconds, longer for an app that keeps reaching the lost node’s address and doubles its waits, and an accurate delivery measure until the lost zone’s probe is replaced.',
     ],
@@ -1282,7 +1292,7 @@ export const liveComments: Design = {
       detection:
         'Records parked: a page for any parked record, and a ticket while the parked queue is not empty.',
       recovery:
-        'The sequencer retries it twice inside the function, then writes the whole record to the parked queue and goes on, but only when it is the only failing video of the batch; two or more fail the batch, so a bug shows as Sequencer behind instead of quiet skips. After a fix the records are put back on the stream carrying their original record numbers, so their comment-key conditions still match, while the skip check uses their new stream sequence numbers; they get later seqs.',
+        'The sequencer retries it twice inside the function, then writes the whole record to the parked queue and goes on, but only when a single video’s records fail in the batch; failing records of two or more videos fail the batch, so a bug shows as Sequencer behind instead of quiet skips. After a fix the records are put back on the stream carrying their original record numbers, so their comment-key conditions still match, while the skip check uses their new stream sequence numbers; they get later seqs.',
     },
     {
       scenario: 'A deploy of the sequencer fails every batch.',
@@ -1295,7 +1305,7 @@ export const liveComments: Design = {
     {
       scenario: 'A pub/sub shard fails over.',
       impact:
-        'Messages on that shard are lost while the replica is promoted: sequencer publishes fail and are counted, and servers’ subscriber connections to it drop.',
+        'Messages on that shard are lost while the replica is promoted: sequencer publishes fail and are counted, and servers’ subscriber connections to it drop. Every stream shard carries videos of that pub/sub shard, and a batch sends its publishes for one pub/sub shard together, so until that shard answers each sequencer batch waits two 200 ms tries and a new connection once, not once per video, before it goes on: invocations stretch from about 100 ms to about half a second, batches grow, and every video’s delivery is up to about half a second slower.',
       detection:
         'ElastiCache failover events through SNS; PublishFailed from the sequencer; Delivery late if it lasts.',
       recovery:
@@ -1349,7 +1359,7 @@ export const liveComments: Design = {
       detection:
         'Stream throttled from WriteProvisionedThroughputExceeded; API errors if it persists.',
       recovery:
-        'Split that shard, at a quiet hour. Each block records the shard of its last record, and the skip check compares sequence numbers only within that shard, so a record from a child shard is treated as new. The design does not rely on the parent shard being finished before its children; a parent record processed after a child record gets a later seq, and a crash during the split can store a comment twice, both stated as limits. The sizing has room for two videos at their cap on one shard, at 88% of its records; their bytes reach about 1 MB a second at a shared window edge.',
+        'Split that shard, at a quiet hour. Each block records the shard of its last record, and the skip check compares sequence numbers only within that shard, so a record from a child shard is treated as new. The design does not rely on the parent shard being finished before its children; a parent record processed after a child record gets a later seq, and a crash during the split can store a comment twice, both stated as limits. The sizing has room for two videos at their cap on one shard, at 88% of its records; at a shared window edge their bytes, 2 × 500 KB plus the shard’s other videos, can pass 1 MB for that second, and the throttled records are retried.',
     },
     {
       scenario: 'The comment store throttles a partition.',
@@ -1374,12 +1384,12 @@ export const liveComments: Design = {
       {
         label: 'Posts and stream records',
         value: '10,000 comments, about 9,500 records a second on 48 shards, 20%',
-        math: 'Comments on all but the busiest videos arrive about one per API task per 100 ms window, so one record each; the busiest at its cap is about 28 a second per task, at most 10 records a second per task: 36 × 9.4 ≈ 340. 9,000 + 340 + deletes and probes ≈ 9,500 of 48 × 1,000.',
+        math: 'Comments on all but the busiest videos arrive about one per API task per 100 ms window, so one record each; the busiest at its cap is about 28 a second per task, at most 10 records a second per task, about 9.4 once the 100 ms windows in which no comment arrived are taken out, at 2.8 arrivals per window: 36 × 9.4 ≈ 340. 9,000 + 340 + deletes and probes ≈ 9,500 of 48 × 1,000.',
       },
       {
         label: 'Busiest stream shard',
         value: 'about 540 records a second, 54%; 880 with two capped videos',
-        math: '9,500 ÷ 48 ≈ 200 per shard + 340 for a capped video = 540. Two: 200 + 680 = 880. Three: 1,220, over the 1,000 limit. Bytes: 1,000 × 250 B = 250 KB a second per capped video, 500 KB across a window edge, under 1 MB; two capped videos on one shard reach about 1 MB a second at a shared window edge.',
+        math: '9,500 ÷ 48 ≈ 200 per shard + 340 for a capped video = 540. Two: 200 + 680 = 880. Three: 1,220, over the 1,000 limit. Bytes: 1,000 × 250 B = 250 KB a second per capped video, 500 KB across a window edge, under 1 MB; two capped videos on one shard can pass 1 MB for one second at a shared window edge, and the throttled records are retried.',
       },
       {
         label: 'Blocks and messages',
@@ -1399,7 +1409,7 @@ export const liveComments: Design = {
       {
         label: 'Store reads',
         value: 'about 16,000 read units a second; about 51,000 after a lost zone',
-        math: 'Sequencer newest-block reads, strongly consistent: about 6,000 small blocks at 1 unit + 1,000 top blocks at 1 to 5 ≈ 7,100. Joins, strongly consistent, about 1,200 small reads of up to 50 blocks of about 300 B, 15 KB at 4 units ≈ 4,800. History 500 pages × about 8 = 4,000, each page at most 100 KB, 12.5 units eventually consistent on the busiest video. 7,100 + 4,800 + 4,000 ≈ 16,000. A lost zone adds about 17,400 catch-up reads a second at 1 unit, since a catch-up reads only the few entries after its cursor, and resyncs for the about 5 of 16 pub/sub shards whose primaries were there: 240 servers × about 1,560 videos, at about 12.5 units for a busy video’s 100 KB and 0.5 for a small one, about 1.08 million units over 60 seconds ≈ 18,000. 16,000 + 17,400 + 18,000 ≈ 51,400, 86% of the warmed 60,000. Warmed to 60,000 on the comments table, quota raised to 80,000.',
+        math: 'Sequencer newest-block reads, strongly consistent: about 6,000 small blocks at 1 unit + 1,000 top blocks at 1 to 5 ≈ 7,100. Joins, strongly consistent, about 1,200 small reads of up to 50 blocks of about 300 B, 15 KB at 4 units ≈ 4,800. History 500 pages × about 8 = 4,000, each page at most 100 KB, 12.5 units eventually consistent on the busiest video. 7,100 + 4,800 + 4,000 ≈ 16,000. A lost zone adds about 17,400 catch-up reads a second at 1 unit, since a catch-up reads only the few entries after its cursor, and resyncs for the about 5 of 16 pub/sub shards whose primaries were there: 240 servers × about 1,560 videos, at about 12.5 units for a busy video’s 100 KB and 0.5 for a small one, about 1.08 million units over 60 seconds ≈ 18,000. 16,000 + 17,400 + 18,000 ≈ 51,400, 86% of the warmed 60,000. Warmed to 60,000 on the comments table, quota raised to 80,000. On the videos table, the ban read of each post that passes the counters is a GetItem of half a unit, eventually consistent: 10,000 a second ≈ 5,000 units, under the 12,000 an on-demand table starts with.',
       },
       {
         label: 'Join storm without the server memory',
@@ -1429,7 +1439,7 @@ export const liveComments: Design = {
       {
         label: 'Reconnect after a lost zone',
         value: 'within about 90 seconds',
-        math: 'TLS ends at the load balancer node, and with cross-zone balancing each node’s connections go to servers in all zones, so viewers on the lost node (1/3) and those on healthy nodes whose server was lost (2/3 × 1/3) lose their connection: 5/9 × 5M ≈ 2.78M. A socket whose far end vanished is noticed after up to 35 s without a heartbeat, plus a random 1 to 5 s; 2.78M ÷ (240 servers × 250 new connections a second = 60,000) ≈ 46 s of admission: 35 + 5 + 46 ≈ 86 s at worst. Catch-up reads: 2.78M × 0.3 × 0.96 ≈ 800,000 over 46 s ≈ 17,400 a second.',
+        math: 'TLS ends at the load balancer node, and with cross-zone balancing each node’s connections go to servers in all zones, so viewers on the lost node (1/3) and those on healthy nodes whose server was lost (2/3 × 1/3) lose their connection: 5/9 × 5M ≈ 2.78M. A socket whose far end vanished is noticed after up to 35 s without a heartbeat, plus a random 1 to 5 s; 2.78M ÷ (240 servers × 250 new connections a second = 60,000) ≈ 46 s of admission: 35 + 5 + 46 ≈ 86 s at worst. Catch-up reads: 2.78M × 0.3 × 0.96 ≈ 800,000 over 46 s ≈ 17,400 a second; with 240 servers the 0.96 is nearer 0.94, about 17,000, and the larger figure is kept. Viewers of the top 1,000 videos are answered from memory, with a skip event when the cursor is older than its 200 entries, and never read. A second read that extends a small video’s memory for an older cursor happens at most once per server and video; even if every small-video reconnect read once, 2.78M × 0.3 ÷ 46 ≈ 18,100 a second, the store would be at about 52,100 units, 87%.',
       },
       {
         label: 'Server memory',
@@ -1439,12 +1449,12 @@ export const liveComments: Design = {
       {
         label: 'Comment API',
         value: '36 tasks at 36%; 24 after a zone, 54%',
-        math: '12,000 posts + 500 history + deletes, bans and replay misses ≈ 13,000 a second ÷ 36,000. Peak needs 13 tasks.',
+        math: '12,000 posts + 500 history + deletes, bans and replay misses ≈ 13,000 a second ÷ 36,000. Peak needs 13 tasks and 20 would survive a zone; 36 keep the API near a third of its capacity, so a burst of app retries after a failure fits without scaling. The price is more records for the busiest video, which grow with the number of tasks.',
       },
       {
         label: 'Post to screen',
         value: 'about 800 ms at p95',
-        math: 'Batch up to 100 ms + put about 20 ms + enhanced fan-out about 70 ms + up to one invocation in progress, 100 ms + the invocation 100 ms + publish a few ms + flush up to 250 ms + the last mile about 100 ms.',
+        math: 'Batch up to 100 ms + put about 20 ms + enhanced fan-out about 70 ms + up to one invocation in progress, 100 ms + the invocation 100 ms + publish a few ms + flush up to 250 ms + the last mile about 100 ms: about 750 ms summed, rounded up to 800.',
       },
       {
         label: 'Storage',
@@ -1461,7 +1471,7 @@ export const liveComments: Design = {
       'Connections size the fleet, not comments: 360 servers hold 5 million sockets, while the API needs 13 tasks for 13,000 requests a second.',
       'Deliveries grow with busy videos × servers, because viewers are placed at random: the top 1,000 videos account for about 97% of the 1.5 million a second. That is the number that forces routing by video at 10x.',
       'Per-video limits come from two places, the stream shard’s 1,000 records and 1 MB a second and the partition’s 1,000 write units; the 100 ms batch and the 1,000-a-second cap keep the busiest video at about a third of its shard’s records, 340 of 1,000, and a fifth of the partition’s write units, two fifths across a window edge.',
-      'Reads are planned per server and video, never per viewer: the server memory is what keeps a join storm at 360 reads.',
+      'Reads are planned per server and video, never per viewer: the server memory is what keeps a join storm at 360 reads, and a cursor older than that memory gets a skip event, not a read.',
       'The fleet is 360 servers where 200 would do, so a zone can go; deploys keep capacity too. Connection servers deploy with minimum healthy 100% and maximum 110%, 36 new tasks at a time; each old task stops accepting, tells its viewers to reconnect over 60 seconds and exits inside its 120-second stop timeout, about 8,300 reconnects a second against 90,000 of admission. A new task needs no warm-up, since it subscribes on demand; its first read of a busy video stops at about 100 KB, so a wave of 36 adds about 900 read units on the busiest partition. The API deploys with minimum healthy 100% and maximum 200%.',
       'A busy shard’s sequencer is never idle: each invocation of about 100 ms takes what arrived during the previous one, so batches grow with load instead of falling behind. It has no state of its own, so a deploy replaces it between batches.',
     ],
@@ -1506,7 +1516,7 @@ export const liveComments: Design = {
         part: 'Sequencer',
         service:
           'AWS Lambda with a Kinesis event source mapping on the enhanced fan-out consumer: batch size 500, no batching window, parallelization factor 1, retries until the records expire, reserved concurrency 60; an Amazon SQS standard queue for parked records, 14 days of retention',
-        why: 'One invocation per shard at a time is the single writer per video. It parks a record that throws twice by writing the whole record to the queue itself, because an on-failure destination in SQS or SNS would receive only the batch’s metadata.',
+        why: 'One invocation per shard at a time is the single writer per video. It parks a record that throws twice by writing the whole record to the queue itself: an on-failure destination in SQS or SNS would receive only the batch’s metadata, and one in S3, which also receives the records, would act on a whole batch after the mapping gave up on it, not on one video’s record.',
         watch:
           'IteratorAge, Errors, Duration, Throttles and ConcurrentExecutions; SQS ApproximateNumberOfMessagesVisible on the parked queue. Custom: DuplicatesDropped, PublishFailed, RecordsParked, SampledEntries.',
       },
@@ -1514,7 +1524,7 @@ export const liveComments: Design = {
         part: 'Comment store',
         service:
           'Amazon DynamoDB, on-demand: comments (blocks keyed by videoId and firstSeq, warmed to 20,000 writes and 60,000 reads a second, read quota raised to 80,000); commentKeys (keyed by video, author and client id, 24-hour TTL, warmed to 30,000 writes); videos (video items, ban items and minute index items, each under its own partition key)',
-        why: 'The conditional block put is the order fence and the conditional key put the dedupe; strongly consistent queries give the sequencer the newest block and servers a range without holes.',
+        why: 'The conditional block put is the order fence and the conditional key put the dedupe; strongly consistent queries give the sequencer the newest block and a server its first page when it starts following a video; gap and resync reads are eventually consistent.',
         watch:
           'ConsumedReadCapacityUnits, ConsumedWriteCapacityUnits, ReadThrottleEvents, WriteThrottleEvents, ConditionalCheckFailedRequests and SuccessfulRequestLatency.',
       },
@@ -1556,7 +1566,7 @@ export const liveComments: Design = {
     ],
     limits: [
       'A Kinesis shard takes up to 1,000 records or 1 MB a second of writes, and a PutRecords call up to 500 records. Retention is 24 hours by default and up to 365 days. An enhanced fan-out consumer gets up to 2 MB a second per shard, typically about 70 ms after the put, and a stream can have up to 20 registered consumers.',
-      'A Lambda Kinesis event source mapping processes one batch per shard at a time, in order; a parallelization factor of 1 to 10 keeps order per partition key. By default it retries a failed batch until its records expire, and it processes each record at least once. An on-failure destination in SQS or SNS receives only metadata about the batch. Batch size goes up to 10,000.',
+      'A Lambda Kinesis event source mapping processes one batch per shard at a time, in order; a parallelization factor of 1 to 10 keeps order per partition key. By default it retries a failed batch until its records expire, and it processes each record at least once. An on-failure destination in SQS or SNS receives only metadata about the batch; one in S3 also receives the invocation record. Batch size goes up to 10,000.',
       'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. An item is at most 400 KB, and a Query page stops at 1 MB. A new on-demand table starts at 4,000 writes and 12,000 reads a second, so the tables are warmed ahead. The default on-demand quota is 40,000 read and 40,000 write request units a second per table, adjustable, and warming is allowed only up to the quota. TTL deletes expired items within a few days, so a comment key may outlive its 24 hours, which only lengthens the dedupe.',
       'ElastiCache metrics are per node. Sharded pub/sub needs cluster mode enabled, and PubSubShardChannels counts sharded channels on Valkey 7.2 and later. Pub/sub delivers at most once. Replication is asynchronous, and failover events arrive through SNS.',
       'A Network Load Balancer cannot carry AWS WAF; WAF attaches to CloudFront, an Application Load Balancer or API Gateway. NLB cross-zone load balancing is off by default. A TLS listener’s idle timeout is 350 seconds and cannot be changed.',
@@ -1579,7 +1589,7 @@ export const liveComments: Design = {
       objective: 'Live delivery',
       target: '99% of comments on screens within 2 seconds of the post, over 28 days',
       measure:
-        'Each of the 3 probes posts one comment a second with its post time in the text and watches all 48 probe videos. Every minute each probe publishes OnTimeSightings, the probe comments it saw within 2 seconds of their post time. The denominator is a fixed 540 a minute (3 probes × 60 comments × 3 watchers), so a dead probe or a lost comment counts as late; late is 540 minus the sum, and a minute with no data counts as all late. A lost zone takes one probe with it: until ECS starts it again in another zone, its 180 sightings and its 120 watchings are missing, and the measure reads about 56% late, a real zone event that costs about a minute of the budget for every two minutes it lasts.',
+        'Each of the 3 probes posts one comment a second with its post time in the text and watches all 48 probe videos. Every minute each probe publishes OnTimeSightings, the probe comments it saw within 2 seconds of their post time. The denominator is a fixed 540 a minute (3 probes × 60 comments × 3 watchers), so a dead probe or a lost comment counts as late; late is 540 minus the sum, and a minute with no data counts as all late. A lost zone takes one probe with it: until ECS starts it again in another zone, its 180 sightings and its 120 watchings are missing, and the measure reads about 56% late, a real zone event that costs about a minute of the budget for every two minutes it lasts. The 48 probe videos are quiet ones, so a sampled busy video has no measure of its own; it shares the stream shards, the sequencers and the pub/sub shards that the probes cross.',
     },
     {
       objective: 'Deletes visible',
@@ -1641,7 +1651,7 @@ export const liveComments: Design = {
     {
       name: 'Store throttled',
       metric:
-        'DynamoDB ReadThrottleEvents and WriteThrottleEvents on the comments and commentKeys tables, each read as FILL(metric, 0) through metric math and combined with MAX, above 0 in 3 of 5 1-minute periods',
+        'DynamoDB ReadThrottleEvents and WriteThrottleEvents on the comments, commentKeys and videos tables, each read as FILL(metric, 0) through metric math and combined with MAX, above 0 in 3 of 5 1-minute periods',
       meaning:
         'A partition or a table is over its limit: usually a new read path per viewer, or traffic above the warmed level. A throttled video stalls its stream shard. It returns to OK when a few minutes pass without throttles.',
     },
@@ -1658,7 +1668,7 @@ export const liveComments: Design = {
     atScale: [
       'At 10x viewers, 50 million, connection servers grow to about 3,600 and deliveries grow with servers × busy videos, ten times each, about 100 times today’s 1.5 million, some 150 million a second: viewers are routed by video so a video of a few thousand viewers lives on a few servers, and the hottest videos are spread over a fixed set.',
       'At 10x comments, the stream grows to about 500 shards and the sequencer with it, one invocation per shard; the per-video cap stays, because a video’s records stay on one shard.',
-      'At 10x on one video, a single shard and a single partition are not enough for more than about 2,000 accepted a second; the API would sample before the stream and store only shown comments and their authors’ copies.',
+      'At 10x on one video, a single shard and a single partition are not enough for more than about 2,000 accepted a second, which across a window edge is 4,000 in one second × 250 B = 1 MB, the shard’s limit; the API would sample before the stream and store only shown comments and their authors’ copies.',
       'At 100x, connection servers and pub/sub relays move into several Regions near viewers, fed by one ordering Region per video.',
     ],
     firstBottleneck:
@@ -1671,6 +1681,7 @@ export const liveComments: Design = {
       'A router that groups viewers by video. Worth it at 10x, when deliveries outgrow the cluster.',
       'Delivery to each screen with no repeats at all. Repeats are dropped by seq, which is cheaper than preventing them.',
       'A job that builds replay files. Blocks by minute behind the edge are enough.',
+      'A second copy of sampled blocks holding only their shown entries. It would make history and replays of the busiest video cheap, about 5 shown comments per 100 KB page today, at the price of a second write per block; the edge cache carries replays instead.',
     ],
   },
 };
