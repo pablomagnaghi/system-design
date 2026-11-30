@@ -13,7 +13,7 @@ export const postSearch: Design = {
       'Results sort by top (text relevance blended with recency and likes, the default), newest first, or most liked.',
       'A search covers the last 30 days by default. A date filter reaches the months kept, the current one and the 23 before it, at most 3 months per query.',
       'A new or edited post is searchable within 15 seconds of its commit for 99% of changes; a cached first page can add up to 5 seconds more.',
-      'A deleted or hidden post is never shown once the post service has the change, and leaves the index within the same 15 seconds.',
+      'A deleted or hidden post is not shown from a second after its commit, and leaves the index within the same 15 seconds.',
       'Results come in pages of 20 with a cursor, and show each post’s current text and exact like count, only for posts the viewer may see.',
     ],
     nonFunctional: [
@@ -43,12 +43,12 @@ export const postSearch: Design = {
     {
       name: 'Search document',
       description:
-        'One per post, with postId as its id and the post’s version as an external version: postId again as a keyword field with doc values, because _id cannot be sorted on, authorId, createdAt, lang, hasMedia, likeBucket, visibility, status, and, only for a live public post, the text and its hashtags and mentions. No _source is stored: hits return only ids and sort values.',
+        'One per post, with postId as its id and the post’s version as an external version: postId again as a keyword field with doc values, because _id has no doc values and should not be sorted on, authorId, createdAt, lang, hasMedia, likeBucket, visibility, status, and, only for a live public post, the text and its hashtags and mentions. No _source is stored: hits return only ids and sort values.',
     },
     {
       name: 'Monthly index and alias',
       description:
-        'Each calendar month of posts is one index per generation, such as posts-g3-2026.11, holding the posts created that month. The alias posts-2026.11 points to the generation being read. A daily job creates next month’s index and alias ahead of time, since automatic index creation is off, and when a month starts it removes the oldest month’s parameter entry and, 5 minutes later, deletes that month’s indexes by name, so 24 indexes hold 23 to 24 months of posts.',
+        'Each calendar month of posts is one index per generation, such as posts-g3-2026.11, holding the posts created that month. The alias posts-2026.11 points to the generation being read. A daily job creates next month’s index and alias ahead of time, since automatic index creation is off, and when a month starts it removes the oldest month’s write-generations entry and, 5 minutes later, deletes that month’s indexes by name, so 24 indexes hold 23 to 24 months of posts.',
     },
     {
       name: 'Index message',
@@ -58,7 +58,7 @@ export const postSearch: Design = {
     {
       name: 'Write generations',
       description:
-        'One parameter that lists, for each month kept, the generations its changes are written to, the one its alias reads first: g3 normally, g3,g4 during a reindex, g4,g3 once that month’s alias has flipped, g4 alone before its g3 index is deleted. A change for a month older than the oldest entry, whose index is gone or about to go, is dropped and counted as OldPostSkipped; a change for a month newer than the newest entry is held and retried like a missing index. A held batch recomputes its target generations from the current parameter on every retry.',
+        'One item in a small DynamoDB table that search owns. It lists, for each month kept, the generations its changes are written to, the one its alias reads first: g3 normally, g3,g4 during a reindex, g4,g3 once that month’s alias has flipped, g4 alone before its g3 index is deleted. It has two writers, the month job and the reindex runbook, and each writes it with a condition on the item’s revision number, so a change computed from an older read is refused and made again from a fresh one. A change for a month older than the oldest entry, whose index is gone or about to go, is dropped and counted as OldPostSkipped; a change for a month newer than the newest entry is held and retried like a missing index. A held batch recomputes its target generations from the current item on every retry.',
     },
     {
       name: 'Cursor',
@@ -89,7 +89,7 @@ export const postSearch: Design = {
       method: 'POST',
       path: '/internal/posts/{id}/like-bucket {bucket}',
       description:
-        'Called by the like service when a post’s count reaches the next power of two. The post service writes likeBucket only if it is missing or lower, and adds 1 to version, so a repeat or a late call changes nothing.',
+        'Called by the like service when a post’s count reaches the next power of two. The post service writes likeBucket only if it is missing or lower, and adds 1 to version, so a repeat or a late call changes nothing. The like service is expected to send the call from its own outbox or change stream and repeat it until acknowledged, so it arrives at least once, made harmless by the only-if-lower write. A call that still never arrives leaves the bucket one step low until the next power of two.',
     },
   ],
   dataFlow: [
@@ -102,7 +102,7 @@ export const postSearch: Design = {
   highLevel: {
     label: 'Index each post by its version, then find it',
     intro:
-      'Follow one post from its commit until it shows up in a search, and watch the design grow: the change stream, an index written by version, shards inside monthly indexes, like counts in buckets, a news event that floods every shard, the cache that absorbs it, the check against the post service before anything is shown, the cursor, the older months, a reindex behind aliases and a lost zone. Until the fourth stage the numbers are about the write path; from then on, requests a second are search requests and the bars on the index show its CPU. Numbers are illustrative. Press play, or step through the stages.',
+      'Follow one post from its commit until it shows up in a search, and watch the design grow: the change stream, an index written by version, shards inside monthly indexes, like counts in buckets, a news event that floods every shard, the cache that absorbs it, the check against the post service before anything is shown, the cursor, the older months, a reindex behind aliases and a lost zone. Through the fourth stage the numbers are about the write path; from then on, requests a second are search requests and the bars on the index show its CPU. Numbers are illustrative. Press play, or step through the stages.',
     nodes: [
       {
         id: 'posts',
@@ -216,7 +216,7 @@ export const postSearch: Design = {
       {
         title: 'Index each change with the post’s version',
         narration:
-          'Indexers take up to 100 changes at a time from the queue and send them to the cluster in one bulk request. Each document is written with the post’s version as an external version: the cluster stores it only if that version is greater than the one it holds, and answers 409 otherwise, which the indexer counts as done. The queue delivers in any order and sometimes twice, so an edit at version 3 can arrive after a like threshold at version 4; it is rejected, and version 4, which already holds the edit, stays. A deleted post is written as a tombstone: a document with the higher version, the status deleted and no text. Indexes refresh every 5 seconds, so a change is searchable about 7 seconds after its commit.',
+          'Indexers take up to 100 changes at a time from the queue and send them to the cluster in one bulk request. Each document is written with the post’s version as an external version: the cluster stores it only if that version is greater than the one it holds, and answers 409 otherwise, which the indexer counts as done. The queue delivers in any order and sometimes twice, so an edit at version 3 can arrive after a like threshold at version 4; it is rejected, and version 4, which already holds the edit, stays. A deleted post is written as a tombstone: a document with the higher version, the status deleted and no text. Indexes refresh every 5 seconds, so a change is searchable within about 7 seconds of its commit.',
         tradeoff:
           'Writing whatever arrives last would let a slow or repeated message put an old text back. The version costs nothing extra, because the post service already counts its writes, and it makes order and repeats irrelevant. Deleting the document instead of writing a tombstone would be smaller, but the cluster keeps a deleted document’s version only for about a minute by default, after which a late older message would bring the text back.',
         nodes: ['queue', 'indexer', 'shards'],
@@ -324,7 +324,7 @@ export const postSearch: Design = {
         narration:
           'On a miss, the coordinator sends the query to one copy of each shard in range. Every query carries the filters status live and visibility public, plus the user’s own; each shard scores its matches and returns its best 25 by the requested sort, and the coordinator merges them into one list of 25. The API then sends those 25 ids and the viewer to the post service, which returns only the posts the viewer may see now: not deleted, not hidden, from an account that is still public and that has not blocked the viewer or been blocked by them. The API returns up to 20 of them in rank order.',
         tradeoff:
-          'Trusting the index alone would show a post for up to 15 seconds after its delete, and longer from a cached page. Checking with the post service costs one batch read per page and makes its answer the last word: a deleted or hidden post is never shown once the post service has the change. Asking for 25 to show 20 leaves room for the few that are dropped; a page that loses more is returned short rather than paying a second round.',
+          'Trusting the index alone would show a post for up to 15 seconds after its delete, and longer from a cached page. Checking with the post service costs one batch read per page and makes its answer the last word: a deleted or hidden post is not shown from a second after its commit. Asking for 25 to show 20 leaves room for the few that are dropped; a page that loses more is returned short rather than paying a second round.',
         nodes: ['api', 'broker', 'shards', 'posts'],
         travel: [
           ['api', 'broker'],
@@ -366,7 +366,7 @@ export const postSearch: Design = {
       {
         title: 'Search older months only when asked',
         narration:
-          'The default 30 days span the current and the previous month, two indexes, or three on 1 March (and 2 March outside leap years), when they reach back into January. A query with a date filter names the aliases of the months it covers, at most 3 months, so 4 indexes and 24 shard requests. The older months sit on the same nodes using disk but almost no CPU. When a month starts, the month job removes the oldest month’s parameter entry and deletes its indexes 5 minutes later, so 24 indexes hold 23 to 24 months of posts.',
+          'The default 30 days usually span the current and the previous month, two indexes. On the 31st of a month they fit in one, and on 1 March (and 2 March outside leap years) they reach back into January, three. A query with a date filter names the aliases of the months it covers, at most 3 months, so 4 indexes and 24 shard requests. The older months sit on the same nodes using disk but almost no CPU. When a month starts, the month job removes the oldest month’s write-generations entry and deletes its indexes 5 minutes later, so 24 indexes hold 23 to 24 months of posts.',
         tradeoff:
           'Searching all 24 months on every query would ask 144 shards each time for posts few people want. The window makes the common query cheap, and costs users an explicit filter to reach older posts. Moving old months to cheaper read-only storage would cut cost, but an edit or delete of an old post would then need the index moved back before it could be applied.',
         nodes: ['broker', 'shards', 'cold'],
@@ -390,7 +390,7 @@ export const postSearch: Design = {
       {
         title: 'Reindex behind aliases',
         narration:
-          'A new analyzer needs every post written again. Empty indexes of generation g4 are created for the 24 months kept and for next month, and every month’s entry in the write-generations parameter becomes g3,g4, so indexers write every change to both. Five minutes later the posts table is exported as of that moment to S3, which reads none of the table’s capacity. The export’s files follow the table’s partitions, not months, so a first pass of the backfill job sorts its items into one S3 prefix per month, in about 8 hours. The job then writes them into g4, a month at a time, at 20,000 documents a second, each with its version, so a newer live write always wins. When a month’s live document counts in both generations agree within 0.01%, one alias request moves posts-2026.03 from g3 to g4 at once.',
+          'A new analyzer needs every post written again. Empty indexes of generation g4 are created for the 24 months kept and for next month, and every month’s entry in the write-generations item becomes g3,g4, so indexers write every change to both. Five minutes later the posts table is exported as of that moment to S3, which reads none of the table’s capacity. The export’s files follow the table’s partitions, not months, so a first pass of the backfill job sorts its items into one S3 prefix per month, in about 8 hours. The job then writes them into g4, a month at a time, at 20,000 documents a second, each with its version, so a newer live write always wins. When a month’s live document counts in both generations agree within 0.01%, one alias request moves posts-2026.03 from g3 to g4 at once.',
         tradeoff:
           'Reindexing inside the cluster would need the documents’ source, which is not stored, and would load the cluster with reads. Rebuilding from the table export costs about 9 days at this rate and up to about four months of extra copies at once, and keeps the post service’s table out of it. Reads never see a half-built index, and flipping a month’s alias back is the rollback for the day both of its generations are still written.',
         nodes: ['backfill', 'shards', 'indexer', 'broker'],
@@ -445,7 +445,7 @@ export const postSearch: Design = {
       title: 'A post is created and becomes searchable',
       kind: 'async',
       summary:
-        'Ana posts “Watching the #finals with friends”. The post service commits p42 at version 1; the stream and the relay put it on the index queue, and an indexer writes it to the November index; it is searchable about 7 seconds after its commit.',
+        'Ana posts “Watching the #finals with friends”. The post service commits p42 at version 1; the stream and the relay put it on the index queue, and an indexer writes it to the November index; it is searchable within about 7 seconds of its commit.',
       runsOn:
         'Amazon DynamoDB → DynamoDB Streams → AWS Lambda relay → Amazon SQS → indexer on ECS Fargate → Amazon OpenSearch Service',
       participants: [
@@ -486,7 +486,7 @@ export const postSearch: Design = {
         {
           from: 'indexer',
           to: 'indexer',
-          label: 'month from postId: 2026.11; its generations in the parameter: g3',
+          label: 'month from postId: 2026.11; its generations in the write-generations item: g3',
           note: 'Live and public, so the document gets the text, the hashtag finals and the mention list. A post that is not live and public would get a document with no text.',
         },
         {
@@ -575,7 +575,7 @@ export const postSearch: Design = {
           from: 'posts',
           to: 'api',
           label: '24 visible posts, p42 absent',
-          note: 'The page shows 20 of them. Nobody sees p42 after the post service has the delete, from the cache or the index.',
+          note: 'The page shows 20 of them. Nobody sees p42 once the post service’s read reflects the delete, within a second of it, from the cache or the index.',
           style: 'reply',
         },
         {
@@ -778,10 +778,10 @@ export const postSearch: Design = {
       summary:
         'A new analyzer for hashtags in non-Latin scripts. Generation g4 is created, both generations are written, the posts table is exported, the backfill fills each month and its alias flips to g4, all without stopping writes or reads.',
       runsOn:
-        'AWS Systems Manager Parameter Store → indexers on ECS Fargate → DynamoDB export to Amazon S3 → backfill job on ECS Fargate → Amazon OpenSearch Service',
+        'Amazon DynamoDB (the write-generations item) → indexers on ECS Fargate → DynamoDB export to Amazon S3 → backfill job on ECS Fargate → Amazon OpenSearch Service',
       participants: [
         { id: 'op', label: 'Operator', service: 'Runbook' },
-        { id: 'param', label: 'Write generations', service: 'SSM Parameter Store' },
+        { id: 'param', label: 'Write generations', service: 'DynamoDB item' },
         { id: 'indexer', label: 'Indexers', service: 'ECS Fargate' },
         { id: 'export', label: 'Table export', service: 'DynamoDB → S3' },
         { id: 'backfill', label: 'Backfill job', service: 'ECS Fargate, one task' },
@@ -797,8 +797,9 @@ export const postSearch: Design = {
         {
           from: 'op',
           to: 'param',
-          label: 'PutParameter write-generations: every month = g3,g4 at 09:00:00',
-          note: 'Indexers read it every 30 seconds, and one that cannot read it for 2 minutes stops taking messages, so by 09:02 every running indexer writes both.',
+          label:
+            'UpdateItem write-generations, if its revision is still 41: every month = g3,g4, at 09:00:00',
+          note: 'One conditional write for all the months: had the month job changed the item since the operator read it, the write would be refused and made again from a fresh read. Indexers read it every 30 seconds, and one that cannot read it for 2 minutes stops taking messages, so by 09:02 every running indexer writes both.',
         },
         {
           from: 'op',
@@ -873,7 +874,7 @@ export const postSearch: Design = {
           from: 'cluster',
           to: 'cluster',
           label: 'standby nodes activate in under a minute',
-          note: 'Each zone holds a full copy, so nothing is copied before search is restored: 18 nodes serve searches again at about 51% at peak, and the replacement copies recover in the background. ClusterStatus.yellow until zone c’s copies are replaced. A single lost node is the same story on a smaller scale: two other copies of each of its shards keep serving while the service replaces it.',
+          note: 'Each zone holds a full copy, so nothing is copied before search is restored: 18 nodes serve searches again at about 51% at peak, with two copies of every shard. Nothing is redistributed while the zone is down: ClusterStatus.yellow until zone c’s nodes return or are replaced and the third copy is rebuilt. A single lost node is the same story on a smaller scale: two other copies of each of its shards keep serving while the service replaces it.',
         },
         {
           from: 'queue',
@@ -916,7 +917,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'Stream, relay, queue, indexers. The relay copies each record’s postId, version, commit time and new image to a standard queue, retrying its batch until the stream records expire; it can only fail on an SQS error, and the Relay behind alarm pages within minutes, long before 24 hours. Three indexer tasks, two bulks of up to 100 in flight each, are the whole write load on the cluster: 6,000 documents a second at most, 12,000 briefly during a deploy, which is 6,000 changes normally and 3,000 while a reindex writes two generations. A held batch recomputes its target generations from the current parameter on every retry. When the cluster is down or refuses work, an indexer keeps its batch, pauses from 1 to 60 seconds and receives nothing new, so an outage holds messages in the queue instead of using up their receive counts. A message whose task dies 5 times, or that a generation rejects with a 400, goes to the dead-letter queue. A change for a month older than the oldest entry in the write-generations parameter, a post whose month has left the index, is deleted and counted as OldPostSkipped, which the freshness measure counts as on time; a change for a month newer than the newest entry, or for a listed month whose index is missing, is treated like a refusal, held and retried, so it shows up as Index late instead of losing changes. Changes older than 24 hours that the relay never copied are rebuilt from an incremental export of the table for that window.',
+        'Stream, relay, queue, indexers. The relay copies each record’s postId, version, commit time and new image to a standard queue, retrying its batch until the stream records expire; it can only fail on an SQS error, and the Relay behind alarm pages within minutes, long before 24 hours. Three indexer tasks, two bulks of up to 100 in flight each, are the whole write load on the cluster: 6,000 documents a second at most, 12,000 briefly during a deploy, which is 6,000 changes normally and 3,000 while a reindex writes two generations. A held batch recomputes its target generations from the current item on every retry. When the cluster is down or refuses work, an indexer keeps its batch, pauses from 1 to 60 seconds and receives nothing new, so an outage holds messages in the queue instead of using up their receive counts. A message whose task dies 5 times, or that a generation rejects with a 400, goes to the dead-letter queue. A change for a month older than the oldest entry in the write-generations item, a post whose month has left the index, is deleted and counted as OldPostSkipped, which the freshness measure counts as on time; a change for a month newer than the newest entry, or for a listed month whose index is missing, is treated like a refusal, held and retried, so it shows up as Index late instead of losing changes. Changes older than 24 hours that the relay never copied are rebuilt from an incremental export of the table for that window.',
     },
     {
       question: 'How are repeated and out-of-order changes made harmless?',
@@ -982,7 +983,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'By time, then by post: one index per month of creation, and inside it 6 primaries chosen by a hash of postId. The default 30 days usually ask 12 shards, 18 on 1 March (and 2 March outside leap years), a query with a date filter at most 24, and every update of a post goes to the index of its creation month, which postId names.',
+        'By time, then by post: one index per month of creation, and inside it 6 primaries chosen by a hash of postId. The default 30 days usually ask 12 shards, 6 on the 31st of a month and 18 on 1 March (and 2 March outside leap years), a query with a date filter at most 24, and every update of a post goes to the index of its creation month, which postId names.',
     },
     {
       question: 'How many shards and replicas?',
@@ -1004,7 +1005,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'Monthly indexes of 6 primaries, about 25 GB each, under the 65 GB a shard may hold with standby, and 2 replicas on a Multi-AZ with Standby domain: 27 data nodes, 9 per zone, 18 serving searches. 24 months and next month’s empty index are 450 shards, 900 during a reindex, about 33 a node. Retention is the month job’s: it removes the oldest month’s parameter entry, waits 5 minutes for every indexer to stop writing it, then deletes that month’s indexes by name, the same order a reindex uses. An age rule would count from each index’s creation, which is early for next month’s index and for a reindexed month.',
+        'Monthly indexes of 6 primaries, about 25 GB each, under the 65 GB a shard may hold with standby, and 2 replicas on a Multi-AZ with Standby domain: 27 data nodes, 9 per zone, 18 serving searches. 24 months and next month’s empty index are 450 shards, 900 during a reindex, about 33 a node. Retention is the month job’s: it removes the oldest month’s write-generations entry, waits 5 minutes for every indexer to stop writing it, then deletes that month’s indexes by name, the same order a reindex uses. An age rule would count from each index’s creation, which is early for next month’s index and for a reindexed month.',
     },
     {
       question: 'Which analyzer turns text into terms?',
@@ -1048,7 +1049,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'Top is the default: function_score multiplies BM25 by a decay on createdAt that halves every 2 days from the origin, and by a factor that grows with likeBucket, then sorts by score and postId. Newest sorts by createdAt and postId; likes by likeBucket, createdAt and postId. The origin is the time of the first page, carried in the cursor, so the decay does not shift between pages. The last sort key is the postId keyword field, since _id cannot be sorted on.',
+        'Top is the default: function_score multiplies BM25 by a decay on createdAt that halves every 2 days from the origin, and by a factor that grows with likeBucket, then sorts by score and postId. Newest sorts by createdAt and postId; likes by likeBucket, createdAt and postId. The origin is the time of the first page, carried in the cursor, so the decay does not shift between pages. The last sort key is the postId keyword field, since _id has no doc values and should not be sorted on.',
     },
     {
       question: 'How do we sort by likes when likes change all the time?',
@@ -1070,7 +1071,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'Buckets to rank, exact counts to show. The like service calls the post service when a count reaches the next power of two; the post service writes likeBucket only if it is missing or lower and adds 1 to version, so a repeated or late call changes nothing and the bucket only moves up. The like count on screen comes from the post service with the page.',
+        'Buckets to rank, exact counts to show. The like service calls the post service when a count reaches the next power of two; the post service writes likeBucket only if it is missing or lower and adds 1 to version, so a repeated or late call changes nothing and the bucket only moves up. The call is assumed to arrive at least once; one that never does leaves the bucket one step low until the next threshold repairs it. The like count on screen comes from the post service with the page.',
     },
     {
       question: 'Where are visibility and privacy applied: when indexing or when searching?',
@@ -1110,7 +1111,7 @@ export const postSearch: Design = {
         {
           name: 'search_after on a sort that ends with postId',
           pros: 'Every page costs what the first did, and nothing is held between pages.',
-          cons: 'No jumping to a page, and a score or bucket that changes across the cursor can skip or repeat a post.',
+          cons: 'No jumping to a page, and a score or bucket that changes across the cursor, or a score that differs between two copies of a shard, can skip or repeat a post.',
         },
       ],
       choice:
@@ -1158,7 +1159,7 @@ export const postSearch: Design = {
         },
       ],
       choice:
-        'Export and aliases. Create the g4 index of each of the 24 months kept and of next month; set every month’s entry to g3,g4; export the table at least 5 minutes later, because an indexer that cannot read the parameter for 2 minutes stops; sort the export into a prefix per month, since its files follow partitions; backfill a month at a time at 20,000 documents a second with external versions, pausing whenever the cluster is not green; flip the month’s alias when live counts agree and list g4 first; a day later set the entry to g4 alone and, 5 minutes after, delete that month’s g3. The rate keeps the cluster at about 59% at peak, from 51%.',
+        'Export and aliases. Create the g4 index of each of the 24 months kept and of next month; set every month’s entry to g3,g4; export the table at least 5 minutes later, because an indexer that cannot read the item for 2 minutes stops; sort the export into a prefix per month, since its files follow partitions; backfill a month at a time at 20,000 documents a second with external versions, pausing whenever the cluster is not green; flip the month’s alias when live counts agree and list g4 first; a day later set the entry to g4 alone and, 5 minutes after, delete that month’s g3. Every one of these changes to the item, like the month job’s, is a conditional write on its revision, so the runbook and the daily job never overwrite each other. The rate keeps the cluster at about 59% at peak, from 51%.',
     },
     {
       question: 'Build the index ourselves or use a search engine?',
@@ -1195,7 +1196,7 @@ export const postSearch: Design = {
       {
         property: 'Deletes and hides',
         promise:
-          'A deleted or hidden post is never shown after the post service has the change, because every page, cached or not, goes through the post service’s batch read. It leaves the index itself within the freshness bound, as a tombstone that keeps rejecting older copies for as long as its month is kept.',
+          'A deleted or hidden post is not shown from a second after its commit, the time the post service’s batch read is assumed to take to reflect it, because every page, cached or not, goes through that read. It leaves the index itself within the freshness bound, as a tombstone that keeps rejecting older copies for as long as its month is kept.',
       },
       {
         property: 'Visibility',
@@ -1223,20 +1224,21 @@ export const postSearch: Design = {
       'DynamoDB Streams holds every committed write once, in order per item, for 24 hours, and the stream has at most two readers: the relay and the post service’s own consumer.',
       'The post service’s batch read reflects a delete, a hide or a block within a second of its commit and answers 25 ids within 100 ms at the 99.99th percentile, at up to 15,000 calls a second, so its misses spend at most 0.01% of the search budget.',
       'When an account goes private or is suspended, the post service rewrites the visibility of that account’s posts within about an hour; until then the batch read drops them and pages can be short.',
+      'The like service delivers each threshold call at least once, from its own outbox or change stream and not as a bare call after its commit.',
       'Index refreshes run every 5 seconds as configured.',
-      'An indexer stops taking messages when it cannot read the write-generations parameter for 2 minutes, and the export for a reindex is requested at least 5 minutes after the parameter changes.',
+      'An indexer stops taking messages when it cannot read the write-generations item for 2 minutes, and the export for a reindex is requested at least 5 minutes after the parameter changes.',
       'Planning figures, to confirm with a load test: 30 ms of shard CPU per uncached search over the default window, 0.3 ms of CPU per document copy written, about 100 ms per bulk of 100.',
     ],
     doesNotGuarantee: [
-      'Exact like ordering. The ranking knows a bucket, a count within a factor of two, and an unlike never lowers it. The count shown is exact.',
+      'Exact like ordering. The ranking knows a bucket, a count within a factor of two, and an unlike never lowers it. A threshold call the like service never delivers leaves the bucket one step low until the next threshold. The count shown is exact.',
       'Full pages. A page loses candidates the post service drops, up to 5 of 25 without a shortfall, and is returned short when more are dropped.',
-      'Stable pages for top or likes. A post whose score or bucket changes across the cursor can be skipped or shown twice; the app hides repeats by postId. A reindex that changes scoring can do the same once, at the flip.',
+      'Stable pages for top or likes. A post whose score or bucket changes across the cursor can be skipped or shown twice; the app hides repeats by postId. Sorted by top, copies of a shard can also score the same post slightly differently, since each has its own segments and deleted documents, so a next page answered by another copy can do the same. A reindex that changes scoring can do it once, at the flip.',
       'Erasure from disk at a given moment. A deleted post’s text leaves results within seconds and is physically removed when a segment merge rewrites its segment.',
       'Freshness during an index outage or a failover. Changes wait in the queue and count as late. In an outage over 12 hours the few hundred messages held by indexers return to the queue every 12 hours with one more receive, and after 2 to 3 days those reach 5 receives and move to the dead-letter queue to be redriven. An outage over 14 days loses queued changes to retention, and an incremental export repairs them.',
       'Changes the relay never copied for more than 24 hours. They leave the stream and are rebuilt from an incremental export of the table for that window, fed to the backfill job.',
       'Searches during the minute a zone fails over. Some fail with a 503, inside the error budget.',
       'Posts from before the oldest month kept, or a date range over 3 months in one query. An edit or delete of such a post is dropped by the indexer, since its month’s index is gone.',
-      'Indexing while Parameter Store cannot be read for more than 2 minutes. Indexers stop taking messages, changes wait in the queue and count as late, and indexing resumes when the parameter can be read.',
+      'Indexing while the write-generations item cannot be read for more than 2 minutes. Indexers stop taking messages, changes wait in the queue and count as late, and indexing resumes when the item can be read.',
       'Rolling back a month’s reindex more than a day after its alias flipped. By then its g3 index is deleted, and undoing it means building another generation.',
       'Search results while the post service’s batch read is down. Searches fail rather than show unchecked posts.',
       'A full page of results for an account’s posts in the hour after it goes private: the index still holds them as public until the post service rewrites them, and they are dropped one by one.',
@@ -1314,7 +1316,7 @@ export const postSearch: Design = {
       detection:
         'HealthyHostCount on the API target group, ECS RunningTaskCount, ClusterStatus.yellow and Nodes on the cluster.',
       recovery:
-        'The standby nodes serve, and the service replaces the lost zone’s copies. ECS starts replacement tasks in the healthy zones. Lambda, SQS and DynamoDB are regional and keep going.',
+        'The standby nodes serve with two copies of every shard, and the third copy is rebuilt when the zone’s nodes return or are replaced. ECS starts replacement tasks in the healthy zones. Lambda, SQS and DynamoDB are regional and keep going.',
     },
     {
       scenario: 'The backfill job crashes, or the cluster turns yellow, during a reindex.',
@@ -1331,12 +1333,21 @@ export const postSearch: Design = {
         'Within a day of the flip, move the alias back to g3 in one request and list g3 first again; both generations of that month are still written. After its g3 index is deleted, the month needs a new generation built.',
     },
     {
-      scenario: 'Parameter Store cannot be read for more than 2 minutes.',
+      scenario: 'The write-generations item cannot be read for more than 2 minutes.',
       impact:
         'Every indexer stops taking messages, so changes wait in the queue and are late; searches are unaffected.',
       detection: 'Index late within minutes, and ConfigReadFailures from the indexers.',
       recovery:
         'Indexers resume on their next successful read and drain the backlog with their spare capacity. Stopping is deliberate: an indexer that kept an old list could miss a generation that a reindex depends on.',
+    },
+    {
+      scenario:
+        'The write-generations item lists a month whose index is missing, for example a generation deleted by hand while still listed.',
+      impact:
+        'Indexers hold every batch with a change for that month, and an indexer that holds a batch receives nothing new, so within minutes all indexing stops. Changes wait in the queue; searches are unaffected.',
+      detection: 'Index late within minutes, and ClusterBusyPauses from the indexers.',
+      recovery:
+        'Correct the entry with a conditional write, or create the missing index. Held batches recompute their targets on the next retry and drain. The conditional write on the revision rules out the likeliest cause, one writer putting back an entry the other had just changed.',
     },
     {
       scenario: 'The daily month job fails to create next month’s indexes.',
@@ -1359,7 +1370,7 @@ export const postSearch: Design = {
   capacity: {
     assumptions: [
       '40 million daily active users and 100 million search requests a day; peak is 3 times the average; a news event brings up to 15,000 a second, 12,000 of them on about 50 queries.',
-      '20 million new posts a day. 2% are edited, 1% deleted and 2% hidden or changed in visibility; like thresholds add about 2 writes per post. That is 60 million changes a day: 20 million creates, 39 million like buckets, 1 million others.',
+      '20 million new posts a day. 2% are edited, 1% deleted and 2% hidden or changed in visibility; like thresholds add about 2 writes per post. That is 60 million changes a day: 20 million creates, 39 million like buckets, 1 million others. Their peak is 2 times the average.',
       'Posts kept searchable about 2 years: 24 monthly indexes. About 250 bytes per document per copy with no source stored, and about 2 KB per queue message.',
       'Normal traffic hits the API task’s cache 30% of the time. The quietest hour is about a quarter of the average, about 300 searches a second.',
       'Planning figures, to confirm with a load test: 30 ms of shard CPU per uncached search over the default window, 0.3 ms of CPU per document copy written, about 100 ms per bulk of 100 documents, and 0.8 ms of CPU per API request.',
@@ -1504,7 +1515,7 @@ export const postSearch: Design = {
         part: 'Index queue',
         service:
           'Amazon SQS standard queue: 30-second visibility, 14 days of retention, redrive to a dead-letter queue after 5 receives, the dead-letter queue kept 14 days, counted from each message’s original send',
-        why: 'Holds changes through any index outage, at any rate the relay sends, and lets each message be retried or parked on its own.',
+        why: 'Holds changes through an index outage of up to 14 days, at any rate the relay sends, and lets each message be retried or parked on its own.',
         watch:
           'ApproximateAgeOfOldestMessage, ApproximateNumberOfMessagesVisible and NumberOfMessagesSent; ApproximateNumberOfMessagesVisible on the dead-letter queue.',
       },
@@ -1519,7 +1530,7 @@ export const postSearch: Design = {
       {
         part: 'Search cluster',
         service:
-          'Amazon OpenSearch Service in the VPC, Multi-AZ with Standby: 3 dedicated master nodes (m6g.large.search), 27 data nodes (r6g.2xlarge.search, 9 per zone, 1 TiB gp3 each), 2 replicas; monthly indexes of 6 primaries, refresh every 5 seconds, no _source, ICU analysis, automatic index creation off, old months deleted by the month job; fine-grained access control mapped to IAM roles',
+          'Amazon OpenSearch Service in the VPC, Multi-AZ with Standby: 3 dedicated master nodes (m6g.xlarge.search), 27 data nodes (r6g.2xlarge.search, 9 per zone, 1 TiB gp3 each), 2 replicas; monthly indexes of 6 primaries, refresh every 5 seconds, no _source, ICU analysis, automatic index creation off, old months deleted by the month job; fine-grained access control mapped to IAM roles',
         why: 'Inverted indexes, scoring, external versions, aliases and zone failover come built in. Each zone holds a full copy and one zone’s nodes are standby, so search is restored after a zone loss before any data moves.',
         watch:
           'ClusterStatus.red, ClusterStatus.yellow, ClusterIndexWritesBlocked, Nodes, CPUUtilization, JVMMemoryPressure, FreeStorageSpace, SearchLatency, IndexingLatency, SearchRate and 5xx.',
@@ -1527,15 +1538,17 @@ export const postSearch: Design = {
       {
         part: 'Month job',
         service: 'Amazon EventBridge Scheduler running an AWS Lambda function once a day',
-        why: 'Creates next month’s index in every generation listed for the current month, with its alias and its entry in the write-generations parameter, each step skipped if already done, and, on the first run of a month, removes the oldest month’s entry and deletes that month’s indexes by name 5 minutes later, so no indexer is still writing them; a backfill still running skips any month whose entry is gone. It runs every day, so next month exists weeks before its first post.',
+        why: 'Creates next month’s index in every generation listed for the current month, with its alias and its entry in the write-generations item, each step skipped if already done, and, on the first run of a month, removes the oldest month’s entry and deletes that month’s indexes by name 5 minutes later, so no indexer is still writing them; a backfill still running skips any month whose entry is gone. It runs every day, so next month exists weeks before its first post.',
         watch:
           'Custom: NextMonthReady, 1 when next month’s indexes, alias and entry all exist. Lambda Errors.',
       },
       {
         part: 'Write generations',
-        service: 'AWS Systems Manager Parameter Store, one standard parameter',
-        why: 'For each month kept, the generations its changes are written to, the one its alias reads first; read by each indexer every 30 seconds. An indexer that cannot read it for 2 minutes stops taking messages, which is what makes the export point of a reindex and the deletion of an old generation safe.',
-        watch: 'Custom, from the indexers: ConfigReadFailures.',
+        service:
+          'Amazon DynamoDB, one item in a small on-demand table that search owns, with a revision number',
+        why: 'For each month kept, the generations its changes are written to, the one its alias reads first; read by each indexer every 30 seconds with a strongly consistent read. Two things change it, the month job and the reindex runbook: each reads the item, changes it and writes it back with the revision plus 1, on the condition that the revision is still the one it read. A refused write starts again from a fresh read, so neither overwrites the other. An indexer that cannot read it for 2 minutes stops taking messages, which is what makes the export point of a reindex and the deletion of an old generation safe.',
+        watch:
+          'Custom, from the indexers: ConfigReadFailures. ConditionalCheckFailedRequests on the table, for refused writes.',
       },
       {
         part: 'Reindex and repair',
@@ -1574,7 +1587,7 @@ export const postSearch: Design = {
       'DynamoDB export to S3 needs point-in-time recovery, reads no capacity, and can export the table as of any time in the recovery window. An incremental export covers at least 15 minutes and at most 24 hours. Export times are not guaranteed.',
       'OpenSearch indexes a document with version_type external only when its version is greater than the stored one. A deleted document’s version is kept for index.gc_deletes, 60 seconds by default, which is why deletes are tombstones.',
       'Multi-AZ with Standby needs three zones, three dedicated master nodes, data nodes in multiples of three and at least two replicas; standby nodes serve no searches and take over in under a minute. A shard may hold at most 65 GB and a node at most 1,000 shards.',
-      'A domain starts with a default limit of 80 nodes for this instance family, adjustable; 27 data and 3 master nodes leave room to grow in threes.',
+      'A domain starts with a default limit of 80 nodes for this instance family, adjustable; 27 data and 3 master nodes leave room to grow in threes. Master nodes are sized by the nodes and shards they manage: the 16 GiB ones here are recommended for up to 60 nodes on OpenSearch 2.17 and later, and larger ones beyond that.',
       'Indexes on UltraWarm storage are read-only until moved back to hot storage, which is why old months stay on hot nodes.',
       'from plus size may not exceed index.max_result_window, 10,000 by default. Point-in-time settings cannot be changed on the service, and a point in time is lost on a node restart or a blue/green deployment.',
       'OpenSearch Service sends most metrics every 60 seconds. ClusterStatus.red and ClusterIndexWritesBlocked are read with Maximum. CPUUtilization with Maximum shows the busiest data node. FreeStorageSpace is reported in MiB per node. ThreadpoolSearchRejected and ThreadpoolWriteRejected are cumulative and reset when a node is replaced, so no alarm uses them.',
@@ -1647,7 +1660,7 @@ export const postSearch: Design = {
       metric:
         'Custom, from the month job: NextMonthReady Maximum below 1 over one 2-day period; missing data counts as breaching',
       meaning:
-        'A ticket: next month’s indexes, alias or parameter entry are missing, or the job did not run. The job runs daily from the 1st, so the ticket comes weeks before the month needs them. A 2-day period always holds at least one daily run, however the run time drifts. It returns to OK once a 2-day period holds a run that reports 1.',
+        'A ticket: next month’s indexes, alias or write-generations entry are missing, or the job did not run. The job runs daily from the 1st, so the ticket comes weeks before the month needs them. A 2-day period always holds at least one daily run, however the run time drifts. It returns to OK once a 2-day period holds a run that reports 1.',
     },
     {
       name: 'Index parked',
@@ -1661,7 +1674,7 @@ export const postSearch: Design = {
     mvp: 'One domain with monthly indexes behind aliases, the stream relay into a queue, indexers writing external versions and tombstones, a search API with newest and top sorts, the check with the post service, and a cursor that ends with postId. Present from day one because they are hard to add once data exists: the post’s version counter, a postId that carries its creation time, documents without text for anything not live and public, and an alias per month. Left out at first: the likes sort and buckets, the task cache, Multi-AZ with Standby (one replica across three zones to start), the canary, and the backfill job, built before the first mapping change.',
     atScale: [
       'At 10x searches, search CPU grows 10x: about 740 vCPU, past the default node limit. Raise the quota and grow data nodes in threes, then split recent and older months into two domains, with the API sending date-filtered queries to the archive domain.',
-      'At 10x posts, months grow to 1.5 TB of primaries: 60 primaries a month would make every default query ask 120 shards, so indexes move to weekly, keeping shards near 25 GB and a query over 30 days near the same shard count per week of data.',
+      'At 10x posts, months grow to 1.5 TB of primaries: at 25 GB a shard that is 60 primaries a month, and every default query would ask 120 shards. Weekly indexes of about 14 primaries bring that to 70 or 84, since 30 days touch 5 or 6 weeks. Each shard request still reads 10 times the posts per day, so the 30 ms planning figure no longer holds and is measured again.',
       'At 10x API tasks, a per-task cache misses more often; a shared cache in front of the cluster becomes worth its upkeep.',
       'At 100x, one cluster per group of languages or regions, old months on read-only warm storage with edits and deletes of old posts applied when an index is moved back, and a learned ranking stage on the top results.',
     ],
