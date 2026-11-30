@@ -6,7 +6,7 @@ export const rideSharing: Design = {
   summary:
     'Match a rider with a nearby driver in seconds: drivers stream their position into in-memory cells that expire on their own, a ride request is a row and a queue message that survives a crash, one transaction decides which driver gets which ride, and every open ride has a due time that a sweeper applies, up to the payment after the trip.',
   difficulty: 'Hard',
-  minutes: 14,
+  minutes: 16,
   requirements: {
     functional: [
       'Riders enter a pickup and a destination and get a fare that stays valid for 5 minutes.',
@@ -19,11 +19,12 @@ export const rideSharing: Design = {
     nonFunctional: [
       '1 million drivers online at peak, each sending a position every 5 seconds: 200,000 location updates a second.',
       'About 8.6 million ride requests a day: 100 a second on average and 400 at peak.',
-      'The first offer goes out within 2 seconds of the request for 99% of requests, and a typical match takes about 8 seconds. After 60 seconds of search, plus any offer still out, the rider is told that no driver was found.',
+      'The first matcher pass, an offer or a finding that nobody is near, ends within 2 seconds of the request for 99% of requests, and a typical match takes about 8 seconds. After 60 seconds of search, plus any offer still out, the rider is told that no driver was found.',
       'A driver holds one offer at a time and is never on two rides; a ride never has two drivers. Both rest on conditional writes in the store, not on timing.',
       'An accepted request is not dropped silently: every ride ends completed, cancelled, expired or in review with a reason, and every completed ride ends charged or failed with a reason.',
       'A rider is charged at most once per ride, the amount that was quoted.',
       'A position used for matching is at most 20 seconds old. Positions are not durable: losing them costs a few seconds of matching, not data.',
+      'The Ride API answers 99.9% of requests within 500 ms and without a server error.',
       'A crowd in one area, such as a stadium emptying, must not make the API fail for everyone else.',
       'Riders and drivers are authenticated, a driver can act only on a ride that was offered or assigned to them, and card numbers never enter the system: the payment provider holds them behind a token.',
     ],
@@ -48,7 +49,7 @@ export const rideSharing: Design = {
     {
       name: 'Ride',
       description:
-        'Its id is the fare id. Rider, pickup, destination, price, quoted trip time, status (matching, accepted, in progress, completed, cancelled, expired, review), end reason, search deadline, the current offer (offer id, driver, expiry), the drivers already offered, the driver, timestamps, payment (pending, queued, charged, failed) with a reason, and a due time with a sweep shard while anything is still open.',
+        'Its id is the fare id. Rider, pickup, destination, price, quoted trip time, status (matching, accepted, in progress, completed, cancelled, expired, review), end reason, search deadline, the current offer (offer id, driver, expiry), an offer round that every new offer increments, the drivers already offered, the driver, timestamps, payment (pending, queued, charged, failed) with a reason, and a due time with a sweep shard while anything is still open.',
     },
     {
       name: 'Driver',
@@ -68,7 +69,7 @@ export const rideSharing: Design = {
     {
       name: 'Match message',
       description:
-        'One queue message per ride request, holding the ride id. It stays in the queue while the ride is matching, wakes a matcher whenever something is due, and is deleted on the first wake-up that finds the ride no longer matching.',
+        'At least one queue message per ride request, and one more per decline or repeated request, each holding the ride id. It stays in the queue while the ride is matching, wakes a matcher whenever something is due, and is deleted on the first wake-up that finds the ride no longer matching.',
     },
     {
       name: 'Payment message',
@@ -140,7 +141,7 @@ export const rideSharing: Design = {
   dataFlow: [
     'Online drivers send a position every 5 seconds. The location service files each one under a map cell and a 10-second bucket in memory, and old buckets expire on their own.',
     'The rider asks for a fare, which is stored, and then requests the ride with the fare id. The Ride API writes the ride row, puts one message on the match queue and answers 202.',
-    'A matcher takes the message, reads the nearest fresh positions, and reserves one driver and writes the offer on the ride in one transaction. The message stays in the queue, hidden until the offer expires.',
+    'A matcher takes the message, reads the nearest fresh positions, and reserves one driver and writes the offer on the ride in one transaction. The message stays in the queue, hidden until just after the offer expires.',
     'The driver’s next position update is answered with the offer. Accept is one transaction that gives the ride its driver and the driver the ride; a decline or 15 seconds of silence lets the matcher move on, for up to 60 seconds of search.',
     'The driver marks the pickup and the drop-off. The drop-off completes the ride, frees the driver and marks the payment pending.',
     'A sweeper applies every due time: it queues pending payments and closes rides that nobody ended. A payment worker charges the quoted fare with the ride id as the idempotency key.',
@@ -179,7 +180,7 @@ export const rideSharing: Design = {
       {
         id: 'matchq',
         title: 'Match queue',
-        detail: 'One message per ride',
+        detail: 'At least one per ride',
         column: 2,
         row: 'middle',
         appearsAt: 4,
@@ -325,7 +326,7 @@ export const rideSharing: Design = {
         ],
         short: 'Crowd',
         metrics: {
-          requestsPerSecond: '54K',
+          requestsPerSecond: '2.5K',
           p95Latency: '20 s',
           errorRate: '30%',
           alerts: ['p95Latency', 'errorRate'],
@@ -385,7 +386,7 @@ export const rideSharing: Design = {
       {
         title: 'One offer per driver, decided in the store',
         narration:
-          'The matcher makes the offer in one transaction on two rows. The ride gets the offer, on the condition that it is still matching and that nobody changed its offer since the matcher read it. The driver’s single offer slot is filled, on the condition that the driver is available and the slot is empty or expired. If the driver’s condition fails, the matcher tries the next candidate, up to 3 in a pass. Then it writes a hint in the in-memory store, and the answer to the driver’s next position update carries the offer. Last, it hides the queue message until the offer expires, 15 seconds after it was made.',
+          'The matcher makes the offer in one transaction on two rows. The ride gets the offer, on the condition that it is still matching and that nobody changed its offer since the matcher read it. The driver’s single offer slot is filled, on the condition that the driver is available and the slot is empty or expired. If the driver’s condition fails, the matcher tries the next candidate, up to 3 in a pass. Then it writes a hint in the in-memory store, and the answer to the driver’s next position update carries the offer. Last, it hides the queue message until just after the offer expires, 16 seconds after it was made.',
         tradeoff:
           'A lock in the in-memory store would be cheaper and can vanish in a failover, so it cannot be the thing that keeps a driver from two offers. Reserving on the driver row costs a transaction per offer, about 500 a second, and holds without any timing assumption. The hint is written after the commit and can be lost: then the driver never sees that offer and it runs out like one nobody answered. The offer also waits for the next position update, 2.5 seconds on average and 5 at worst, which is the price of having no connection to push it through.',
         nodes: ['matcher', 'store', 'geo', 'locations', 'driver'],
@@ -410,9 +411,9 @@ export const rideSharing: Design = {
       {
         title: 'Accept, decline or no answer',
         narration:
-          'The driver accepts through the Ride API. One transaction sets the ride to accepted with this driver, if the ride is still matching with this offer, and sets the driver to busy with this ride, if the driver is available and still holds this offer. A decline clears the offer on both rows and puts a second message on the queue so a matcher runs at once. No answer needs no code: the hidden message returns when the offer expires and the matcher tries the next driver. After 60 seconds of search with no offer out, the matcher ends the ride as expired with the reason no driver.',
+          'The driver accepts through the Ride API. One transaction sets the ride to accepted with this driver, if the ride is still matching with this offer, and sets the driver to busy with this ride, if the driver is available and still holds this offer. A decline clears the offer on both rows and puts a second message on the queue so a matcher runs at once. No answer needs no code: the hidden message returns just after the offer expires and the matcher tries the next driver. After 60 seconds of search with no offer out, the matcher ends the ride as expired with the reason no driver.',
         tradeoff:
-          'Offering to one driver at a time is fair to drivers and slower for the rider: every offer that gets no answer costs up to 15 seconds, while a decline moves on at once, and 4 in 5 offers are accepted. Offering to several at once would be faster and would leave drivers who said yes with nothing. Using the queue message as the timer means a matcher that crashes loses nothing, because the message returns by itself; the cost is a message that is received many times by design, so the queue’s count of receives cannot be a tight guard against a poisoned message.',
+          'Offering to one driver at a time is fair to drivers and slower for the rider: every offer that gets no answer costs about 16 seconds, while a decline moves on at once, and 4 in 5 offers are accepted. Offering to several at once would be faster and would leave drivers who said yes with nothing. Using the queue message as the timer means a matcher that crashes loses nothing, because the message returns by itself; the cost is a message that is received many times by design, so the queue’s count of receives cannot be a tight guard against a poisoned message.',
         nodes: ['driver', 'api', 'store', 'matchq', 'matcher'],
         travel: [
           ['driver', 'api'],
@@ -496,7 +497,7 @@ export const rideSharing: Design = {
           errorRate: '0.01%',
           custom: [
             { label: 'Charges', value: '400/s' },
-            { label: 'Drop-off to charge', value: '20 s' },
+            { label: 'Drop-off to charge', value: 'up to 20 s' },
           ],
         },
         load: { sweeper: 40, store: 45, payq: 20, pay: 35, provider: 35 },
@@ -619,7 +620,7 @@ export const rideSharing: Design = {
       title: 'The matcher makes one offer',
       kind: 'queue',
       summary:
-        'A matcher takes Ana’s ride from the queue, finds the nearest fresh drivers, reserves Dana and writes the offer on the ride in one transaction, then leaves the message hidden until the offer expires.',
+        'A matcher takes Ana’s ride from the queue, finds the nearest fresh drivers, reserves Dana and writes the offer on the ride in one transaction, then leaves the message hidden until just after the offer expires.',
       runsOn:
         'Amazon SQS → Matcher on ECS Fargate → ElastiCache for Valkey → Route service → Amazon DynamoDB',
       participants: [
@@ -641,7 +642,7 @@ export const rideSharing: Design = {
           from: 'm',
           to: 'ddb',
           label: 'GetItem ride F42, consistent',
-          note: 'Matching, round 0, no offer. A ride that is no longer matching means the message has done its job and is deleted. A ride with a live offer means there is nothing to do yet, and the message is hidden until that offer expires.',
+          note: 'Matching, round 0, no offer. A ride that is no longer matching means the message has done its job and is deleted. A ride with a live offer means there is nothing to do yet, and the message is hidden until just after that offer expires.',
         },
         {
           from: 'm',
@@ -827,7 +828,7 @@ export const rideSharing: Design = {
           from: 'q',
           to: 'm',
           label: 'ReceiveMessage, the first message, at second 16',
-          note: 'It finds offer O2 still live and hides itself until O2 expires. Two messages now watch one ride; both are deleted as soon as a matcher finds the ride no longer matching.',
+          note: 'It finds offer O2 still live and hides itself until just after O2 expires. Two messages now watch one ride; both are deleted as soon as a matcher finds the ride no longer matching.',
           style: 'async',
         },
         {
@@ -920,7 +921,7 @@ export const rideSharing: Design = {
           from: 'sw',
           to: 'ddb',
           label: 'Query due index: shard n, dueAt <= now, oldest first',
-          note: 'Every 15 seconds, for each of the 32 shards in parallel. The index is read with eventual consistency, so the sweeper treats what it reads as a list of candidates, not as facts.',
+          note: 'Every 15 seconds, for each of the 32 shards in parallel. The index is read with eventual consistency, and it projects keys only, so the sweeper treats what it reads as a list of candidates, not as facts, and reads each ride from the table before it acts.',
         },
         {
           from: 'sw',
@@ -1060,7 +1061,7 @@ export const rideSharing: Design = {
           from: 'q',
           to: 'm',
           label: 'ReceiveMessage M2',
-          note: 'M1 already produced offer O1. The matcher holding M2 reads the ride, sees a live offer and hides M2 until it expires. If both had read the ride before any offer, both would try a transaction with round 0, and one would be refused.',
+          note: 'M1 already produced offer O1. The matcher holding M2 reads the ride, sees a live offer and hides M2 until just after it expires. If both had read the ride before any offer, both would try a transaction with round 0, and one would be refused.',
           style: 'async',
         },
         {
@@ -1111,7 +1112,7 @@ export const rideSharing: Design = {
           from: 'm',
           to: 'geo',
           label: 'GEOSEARCH × 18, then EXISTS on the hints',
-          note: 'Up to 4,000 rides are searching at once, each every 5 seconds: 800 passes a second and about 14,400 searches a second on the keys of nine cells. Even if they all land on one shard, it goes from 80,000 commands a second to about 94,000, of the 150,000 it is planned for. Like the 80,000, that figure leaves out the matchers’ normal searches and the hint commands, which are keyed by driver and spread over every shard: about 2% more.',
+          note: 'Up to 4,000 rides are searching at once, each every 5 seconds: 800 passes a second and about 14,400 searches a second on the keys of nine cells. Even if they all land on one shard, it goes from 80,000 commands a second to about 94,000, of the 150,000 it is planned for. A search costs more engine time than a write, one more reason the 150,000 is confirmed with a load test. Like the 80,000, that figure leaves out the matchers’ normal searches and the hint commands, which are keyed by driver and spread over every shard: about 2% more.',
         },
         {
           from: 'm',
@@ -1164,7 +1165,7 @@ export const rideSharing: Design = {
         {
           name: 'One set per city',
           pros: 'One search per query, no neighbours to think about.',
-          cons: 'A city’s whole write rate lands on one key and so on one shard, which cannot be split, and a search scans a set of a hundred thousand members.',
+          cons: 'A city’s whole write rate lands on one key and so on one shard, which cannot be split. The search itself would stay cheap, because it reads only the part of the set near the pickup; the write rate on one key is the problem.',
         },
         {
           name: 'Small cells of a few hundred metres, one long-lived set each',
@@ -1178,7 +1179,7 @@ export const rideSharing: Design = {
         },
       ],
       choice:
-        'Cells of 5 geohash characters, about 4.9 km on a side at the equator and narrower toward the poles, with a new key every 10 seconds that expires 30 seconds after its last write. A reader takes the current and the previous bucket, which bounds the age of a position at 20 seconds and makes a silent driver disappear with no job. The nine cells cover the 2 km search wherever a cell is at least 2 km wide, which holds in every large city.',
+        'Cells of 5 geohash characters, about 4.9 km on a side at the equator and narrower toward the poles, with a new key every 10 seconds that expires 30 seconds after its last write, one bucket of margin over the 20 seconds that readers use. A reader takes the current and the previous bucket, which bounds the age of a position at 20 seconds and makes a silent driver disappear with no job. The nine cells cover the 2 km search wherever a cell is at least 2 km wide, which holds in every large city.',
     },
     {
       question: 'How do we take 200,000 positions a second, and what may be lost?',
@@ -1240,7 +1241,7 @@ export const rideSharing: Design = {
         },
         {
           name: 'The queue message is the timer',
-          pros: 'After making an offer the matcher hides the ride’s message until the offer expires. A crash at any point returns the message after 30 seconds by itself. A decline adds a message to act sooner.',
+          pros: 'After making an offer the matcher hides the ride’s message until just after the offer expires. A crash at any point returns the message after 30 seconds by itself. A decline adds a message to act sooner.',
           cons: 'One message is received many times, so the dead-letter threshold must be high, 40 receives, and a poisoned message takes about 20 minutes to be set aside. The age of the oldest message stops being a useful signal on this queue.',
         },
       ],
@@ -1424,7 +1425,7 @@ export const rideSharing: Design = {
       {
         property: 'One offer at a time',
         promise:
-          'A driver row has one offer slot, filled only when it is empty or past its expiry. A new offer replaces an old one only after the old one expired by the writer’s clock, and an offer that was replaced can no longer be accepted.',
+          'A driver row has one offer slot, filled only when it is empty or past its expiry. A new offer replaces an old one only after the old one expired by the writer’s clock, and an offer that was replaced can no longer be accepted. An offer past its expiry can still be accepted until it is replaced.',
       },
       {
         property: 'Every request ends',
@@ -1467,7 +1468,7 @@ export const rideSharing: Design = {
       'That an offer reaches the driver’s phone. The hint is written after the offer is committed and lives in a store that can lose it; an offer the driver never saw expires like one they did not answer.',
       'An instant offer. It waits for the driver’s next position update, up to 5 seconds.',
       'That a waiting ride is woken on time under a backlog. A standard queue promises no order, and SQS moves a message that was received three or more times without being deleted to the back of the queue, so a ride that has waited longest can be served after newer ones and leave matching later than 76 seconds. Such a ride counts as a late search.',
-      'That a driver who declined can be offered another ride at once. Their slot is free, but their hint stays for up to 15 seconds and other searches skip them until it expires.',
+      'That a driver who declined, or whose ride was cancelled seconds after they accepted it, can be offered another ride at once. A decline frees the slot and a cancel makes the driver available, but the hint stays for up to 15 seconds from the offer and other searches skip them until it expires. An accept does not clear the slot either, so after such a cancel the slot also blocks a new offer until it expires.',
       'Durable positions. A failover loses the last writes of a shard and a lost shard comes back empty; both are refilled within 5 seconds by the next updates.',
       'That a completed trip is paid. The card is charged after the drop-off and can be declined, and no amount is held beforehand.',
       'That a payment recorded as failed with the reason provider unavailable or timeout took no money. A charge call that timed out may have gone through; a later retry with the same key learns it, but if the provider never answers again within 24 hours the row cannot know. Reconciling against the provider’s reports is out of scope.',
@@ -1656,7 +1657,12 @@ export const rideSharing: Design = {
       {
         label: 'Status polls',
         value: '50,000 per second, 25,000 read units',
-        math: 'Matching: 4,000 rides ÷ 2 s = 2,000/s. Afterwards: 360,000 rides × 2 apps ÷ 15 s = 48,000/s. 50,000 × 0.5 read units = 25,000.',
+        math: 'Matching: 4,000 rides ÷ 2 s = 2,000/s. Afterwards: 360,000 rides × 2 apps ÷ 15 s = 48,000/s. 50,000 × 0.5 read units = 25,000. Only the polls are counted: the strongly consistent reads of single rows by the matchers and the Ride API and the sweeper’s reads add a few thousand read units a second.',
+      },
+      {
+        label: 'Route service',
+        value: '~2,500 calls per second',
+        math: '2,000 quotes/s + one ranking call for each of the 500 passes/s that make an offer, with 5 drivers in it. A pass that finds no candidate makes no call, so the hot area adds little.',
       },
       {
         label: 'Ride API at peak',
@@ -1677,7 +1683,7 @@ export const rideSharing: Design = {
       {
         label: 'Sweeper pass',
         value: '~6,000 rides per pass, ~190 per shard',
-        math: '400 payments/s become due × 15 s = 6,000; ÷ 32 = 187.5. Each is one entry in a batch of 10 and one update.',
+        math: '400 payments/s become due × 15 s = 6,000; ÷ 32 = 187.5. Each is one read of the ride, one entry in a batch of 10 and one update.',
       },
       {
         label: 'Payments',
@@ -1701,10 +1707,10 @@ export const rideSharing: Design = {
       },
     ],
     implications: [
-      'Positions are 200,000 writes a second of values that live 5 seconds, 500 times the rate of ride requests. That gap is why they get their own service, their own load balancer and an in-memory store, and why nothing durable is ever written per position.',
+      'Positions are 200,000 updates a second, 128,000 of them stored at peak, of values that live 5 seconds, 500 times the rate of ride requests. That gap is why they get their own service, their own load balancer and an in-memory store, and why nothing durable is ever written per position.',
       'The index needs about 260 MB, so memory never decides its size. Commands do: at peak the 8 shards run at 53% of their planned rate, which leaves room for the hot area’s searches, about 14,400 a second more on one shard at worst. If every online driver were available the same shards would run at 83%, still under the plan and with little to spare.',
       'A cell is a key, and a key lives on one shard. 5 km cells keep the hottest key near 1,000 writes a second, where one key per city would put 20,000 on a single shard that cannot be split.',
-      'The largest load on the Ride API is not rides but polls: 50,000 of its 54,000 requests a second and 25,000 read units on the rides table, against a default table quota of 40,000 and the 12,000 reads a second that a new on-demand table sustains, so the table is pre-warmed for reads as well as for writes. It is the first thing that stops fitting.',
+      'The largest load on the Ride API is not rides but polls: 50,000 of its 54,000 requests a second and 25,000 read units on the rides table, against a default table quota of 40,000 and the 12,000 read units a second that a new on-demand table sustains, so the table is pre-warmed for reads as well as for writes. It is the first thing that stops fitting.',
       'An offer is a transaction of 4 write units and there are 500 a second, which is small next to what it buys: no lock service and no timing assumption for who gets a driver.',
       'The due index takes about as many write units as the rides table itself, 4,000 a second, because each change of a due time is a delete and a put. 32 shard values keep each one at 125 a second, far from a partition’s limit, and the index must stay unthrottled because a throttled index throttles the table.',
       'A hot area nearly doubles the matcher’s passes, from 1,000 to 1,800 a second, and adds little to the API: its 4,000 searching rides are 2,000 more status polls a second and 67 requests a second, about 4% more traffic and about 1,000 read units. That is the whole point of the queue: waiting riders cost matcher passes every 5 seconds, not API workers.',
@@ -1729,7 +1735,7 @@ export const rideSharing: Design = {
         part: 'Location service',
         service:
           'A second Application Load Balancer with AWS WAF, in front of its own Amazon ECS service on AWS Fargate',
-        why: 'Takes 200,000 position updates a second and nothing else. Its own load balancer and tasks keep that traffic, which may be dropped, away from ride requests, which may not. It talks only to the geo index.',
+        why: 'Takes 200,000 position updates a second and nothing else. Its own load balancer and tasks keep that traffic, which may be dropped, away from ride requests, which may not. It talks only to the geo index. AWS WAF bills per request, so at this rate it is a cost to weigh: a rate rule per token inside the service is the alternative.',
         watch:
           'ALB RequestCount, TargetResponseTime, HTTPCode_Target_5XX_Count and HTTPCode_ELB_5XX_Count; ECS CPUUtilization. Custom: positions received by status, positions stored and index write failures.',
       },
@@ -1745,7 +1751,7 @@ export const rideSharing: Design = {
         part: 'Match queue',
         service:
           'An Amazon SQS standard queue with a 30 s visibility timeout and redrive after 40 receives to a dead-letter queue that keeps 14 days',
-        why: 'Holds one message per ride request, and one more per decline, until a matcher finds the ride no longer matching. The visibility timeout is the offer timer: the matcher sets it per message to the time the offer expires. Standard queues deliver at least once and in no order, which the conditional writes already assume.',
+        why: 'Holds one message per ride request, and one more per decline or repeated request, until a matcher finds the ride no longer matching. The visibility timeout is the offer timer: the matcher sets it per message to one second past the time the offer expires. Standard queues deliver at least once and in no order, which the conditional writes already assume.',
         watch:
           'ApproximateNumberOfMessagesVisible, ApproximateNumberOfMessagesNotVisible and NumberOfMessagesSent. Not ApproximateAgeOfOldestMessage: a message here is received many times by design.',
       },
@@ -1761,7 +1767,7 @@ export const rideSharing: Design = {
         part: 'Rides and drivers',
         service:
           'Amazon DynamoDB, on-demand: a rides table keyed by ride id with a global secondary index on sweep shard and due time, a drivers table keyed by driver id, and a fares table keyed by fare id with time to live',
-        why: 'Conditional writes are every state change, a transaction across the ride and the driver is every offer, acceptance and ending, and a consistent read tells a handler what state a ride is in. The index is sparse: a ride is in it only while it has a due time.',
+        why: 'Conditional writes are every state change, a transaction across the ride and the driver is every offer, acceptance and ending, and a consistent read tells a handler what state a ride is in. The index is sparse, a ride is in it only while it has a due time, and it projects keys only, so a write that leaves the due time alone, such as an offer, costs the index nothing.',
         watch:
           'ThrottledRequests, WriteKeyRangeThroughputThrottleEvents on the table and on the index, SystemErrors, TransactionConflict, ConditionalCheckFailedRequests, ConsumedWriteCapacityUnits, ConsumedReadCapacityUnits and SuccessfulRequestLatency.',
       },
@@ -1814,7 +1820,7 @@ export const rideSharing: Design = {
       'A CloudWatch alarm reads more data points than its evaluation periods, a span called the evaluation range, and every real data point in that range is used before a missing one is filled in. So an alarm that counts missing data as breaching fires on silence only once the last real data point has left the range, and one that counts it as not breaching returns to OK only once the breaching points have left it. CloudWatch gives no fixed size for the range, only that it depends on the alarm’s period and the metric’s resolution, so those delays are written here as a few minutes.',
       'A DynamoDB transaction changes up to 100 items and 4 MB as all or nothing, cannot touch the same item twice, and costs two writes per item. DynamoDB states that this capacity is consumed even when a transaction does not succeed, as when it is cancelled because a condition failed.',
       'DynamoDB isolates a transaction from other transactions and from single writes on the same items as if they ran one after another. Two that overlap on an item can be cancelled as a conflict, counted in TransactionConflict.',
-      'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A new on-demand table sustains 4,000 writes and 12,000 reads a second until its warm throughput is raised. The polls alone need 25,000 read units, so the rides table and its index are pre-warmed before launch, for reads as well as for writes.',
+      'A DynamoDB partition takes 1,000 write units and 3,000 read units a second. A new on-demand table sustains 4,000 write units and 12,000 read units a second until its warm throughput is raised. The polls alone need 25,000 read units, so the rides table and its index are pre-warmed before launch, for reads as well as for writes.',
       'A DynamoDB on-demand table, and each of its global secondary indexes, has a default quota of 40,000 read and 40,000 write request units a second, which can be raised on request. The polls use 25,000 read units of it.',
       'A global secondary index is updated asynchronously and can only be read with eventual consistency. Changing an indexed key attribute costs two index writes, a delete and a put, and an index that is throttled throttles writes to its table.',
       'DynamoDB time to live deletes an item within a few days of its expiry, not at it. A fare is checked against its own expiry field, never against whether the row still exists.',
@@ -1858,7 +1864,7 @@ export const rideSharing: Design = {
       target:
         '99% of completed rides charged, or failed with a reason, within 10 min of the drop-off, over 28 days',
       measure:
-        'Result time minus completion time on each ride, published by whoever records the result: the payment workers, or the sweeper for a payment it closes as failed at 25 hours, which is a miss. The share is taken over completed rides, which the Ride API counts on the drop-off. The usual time is about 20 s. The independent signals are ApproximateAgeOfOldestMessage on the payment queue and the sweeper’s lag.',
+        'Result time minus completion time on each ride, published by whoever records the result: the payment workers, or the sweeper for a payment it closes as failed at 25 hours, which is a miss. The share is taken over completed rides, which the Ride API counts on the drop-off. The usual time is up to about 20 s. The independent signals are ApproximateAgeOfOldestMessage on the payment queue and the sweeper’s lag.',
     },
     {
       objective: 'Due times',
@@ -1907,7 +1913,7 @@ export const rideSharing: Design = {
       metric:
         'Custom, from the matchers: offers found expired with no answer above 30% of offers made, for 5 minutes; missing data is not breaching',
       meaning:
-        'Normal is about 10%. Three times that means offers are not reaching phones: hints are being lost, the location service is not returning them, or matchers are crashing after the commit. Riders wait 15 seconds per lost offer. Check the geo index and the location service first.',
+        'Normal is about 10%. Three times that means offers are not reaching phones: hints are being lost, the location service is not returning them, or matchers are crashing after the commit. Riders wait about 16 seconds per lost offer. Check the geo index and the location service first.',
     },
     {
       name: 'Searches ending late',
@@ -1963,8 +1969,8 @@ export const rideSharing: Design = {
     mvp: 'One city. A single in-memory node with a replica holds the geo index, with the cell and bucket keys from the first day because they cost nothing extra. One Ride API service also takes the position updates. The match queue, the offer and accept transactions, the due times with a single sweeper, and the payment keyed by ride id are all in the first version: they are what keeps a driver on one ride and a rider charged once, and neither can be added after it has gone wrong. Left out at first: the route service, replaced by straight-line distance times 1.3 for both quotes and ranking, and the separate load balancer for positions.',
     atScale: [
       'At 10x (2 million position updates a second, 4,000 requests a second), polling comes first: 500,000 reads a second is more than any reasonable quota on one table. Phones keep a connection open, the Ride API pushes each change of a ride once, and a slow poll remains as the fallback. Offers travel on the same connection, which also removes the wait for the next position update.',
-      'At 10x, the geo index grows from 8 to about 80 shards, past the default quota of 90 nodes per cluster once replicas are counted, so the quota is raised or the index is split into one cluster per group of cities. Drivers who are standing still report less often, which cuts the write rate without hurting matching.',
-      'At 10x, the sweeper handles 4,000 rides a second and one task is no longer enough. The due index goes from 32 to 256 shard values, and several sweeper tasks each hold a lease on a range of them, taken with a conditional write.',
+      'At 10x, the geo index grows from 8 to about 80 shards, past the default quota of 90 nodes per cluster once replicas are counted, so the quota is raised or the index is split into one cluster per group of cities. Drivers who are standing still report less often, with longer buckets so they stay visible, which cuts the write rate without hurting matching.',
+      'At 10x, the sweeper handles 4,000 rides a second and one task is no longer enough. The due index goes from 32 to 256 shard values, and several sweeper tasks each hold a lease on a range of them, taken with a conditional write. The rides table then writes about 42,000 units a second and the due index about 40,000, so the default quota of 40,000 write units is raised for both.',
       'At 10x, one city’s event can be larger than the whole matcher pool’s headroom, so the match queue and the matcher pool are split per city, each scaling by itself.',
       'At 100x, one Region is too far from most cities and too large to fail at once. Each group of cities runs the whole design in its own Region: a ride belongs to the Region of its pickup, a driver to the Region they are driving in, and no transaction crosses Regions.',
     ],
