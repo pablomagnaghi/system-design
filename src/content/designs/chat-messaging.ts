@@ -4,12 +4,12 @@ export const chatMessaging: Design = {
   slug: 'chat-messaging',
   title: 'Chat messaging',
   summary:
-    'Deliver one-to-one and group messages in real time to millions of connected devices, keep them in order, never lose a message acknowledged as sent, short of losing the region, when a phone is offline or a server dies, and let every device catch up where it left off.',
+    'Deliver one-to-one and group messages in real time to millions of connected devices, keep them in order, let every device catch up where it left off, and never lose a message acknowledged as sent, short of losing the region, even when a phone is offline or a server dies.',
   difficulty: 'Hard',
-  minutes: 10,
+  minutes: 16,
   requirements: {
     functional: [
-      'Send messages in one-to-one chats and in groups of up to a few hundred members.',
+      'Send messages in one-to-one chats and in groups of up to 500 members.',
       'Deliver instantly to online devices, and on reconnect to devices that were offline.',
       'Keep history so a user can scroll back and use several devices.',
       'Show sent, delivered and read status.',
@@ -17,9 +17,9 @@ export const chatMessaging: Design = {
       'Add and remove group members, and show who is typing and who is online.',
     ],
     nonFunctional: [
-      'Delivery to an online recipient typically in a couple of hundred milliseconds, and within 500 ms for 99% of messages.',
+      'Delivery to an online recipient typically within a hundred milliseconds of the append, and within 500 ms for 99% of messages.',
       'No message acknowledged as sent is lost, short of losing the region; order is preserved within a chat.',
-      'Hundreds of millions of users, tens of millions connected at once.',
+      '300M daily users, with 50M devices connected at peak.',
       'Losing a server only causes a reconnect, never missing messages.',
       'Only members of a conversation can send to it, read it or receive it; every connection is authenticated and encrypted in transit.',
     ],
@@ -44,7 +44,13 @@ export const chatMessaging: Design = {
     { name: 'Device', description: 'A user’s phone or browser, with its last synced cursors.' },
     {
       name: 'Inbox',
-      description: 'Per user: which conversations have messages the user has not synced yet.',
+      description:
+        'Per user and conversation: the latest sequence. A device compares it with its own cursor.',
+    },
+    {
+      name: 'Membership',
+      description:
+        'Per conversation and user: the sequences of the join and of the leave, and the member’s read cursor.',
     },
   ],
   api: [
@@ -55,13 +61,43 @@ export const chatMessaging: Design = {
     },
     {
       method: 'WS',
+      path: 'edit | delete { conversationId, clientMessageId, targetSeq, body? }',
+      description:
+        'A new event with its own sequence that points at the message it changes. Only the author may edit; the author or a group admin may delete.',
+    },
+    {
+      method: 'WS',
       path: 'push { message } · ack { conversationId, seq }',
       description: 'Server pushes new messages; the device acks what it has stored.',
     },
     {
+      method: 'WS',
+      path: 'read { conversationId, seq } · typing { conversationId }',
+      description:
+        'A read moves the member’s read cursor. Typing is an ephemeral hint, never stored and never acked.',
+    },
+    {
       method: 'GET',
-      path: '/conversations/{id}/messages?after={seq}',
-      description: 'Catch-up and history paging, used on reconnect and when scrolling back.',
+      path: '/inbox',
+      description:
+        'The latest sequence of each of the caller’s conversations, which a device compares with its own cursors.',
+    },
+    {
+      method: 'GET',
+      path: '/conversations/{id}/messages?after={seq}&before={seq}&limit={n}',
+      description:
+        'One page of at most limit messages: after for catch-up from a cursor, before for scrolling back. Clipped to the caller’s range between join and leave and to the retained-from watermark.',
+    },
+    {
+      method: 'POST',
+      path: '/conversations/{id}/members · DELETE /conversations/{id}/members/{userId}',
+      description:
+        'A group admin adds or removes a member. Each change is an event with its own sequence.',
+    },
+    {
+      method: 'POST',
+      path: '/conversations/{id}/uploads',
+      description: 'Returns a presigned URL for one object key, after a membership check.',
     },
   ],
   dataFlow: [
@@ -73,7 +109,7 @@ export const chatMessaging: Design = {
   highLevel: {
     label: 'Send a message to a group',
     intro:
-      'Follow one message from the sender’s phone, through ordering and storage, to every member of the group, online or not. The design grows as the message service, the store, inboxes, pub/sub and push join, and then a whole zone of gateways fails. Numbers are illustrative. Press play, or step through the stages.',
+      'Follow one message from the sender’s phone, through ordering and storage, to every member of the group, online or not. The design grows as the message service, the store, inboxes, pub/sub and push join, and then a whole zone of gateways fails. The latency in each stage is the 95th percentile of delivery to an online device, from the store append to the device ack. Numbers are illustrative. Press play, or step through the stages.',
     nodes: [
       { id: 'devices', title: 'Devices', detail: 'Phones and browsers', column: 0, row: 'middle' },
       { id: 'lb', title: 'Load balancer', detail: 'Long-lived sockets', column: 1, row: 'middle' },
@@ -112,7 +148,7 @@ export const chatMessaging: Design = {
       {
         id: 'inbox',
         title: 'Inboxes',
-        detail: 'Unsynced chats',
+        detail: 'Latest seq per chat',
         column: 4,
         row: 'bottom',
         appearsAt: 3,
@@ -158,7 +194,7 @@ export const chatMessaging: Design = {
           errorRate: '0.01%',
           healthy: '500 / 500',
         },
-        load: { lb: 30, gateway: 55, presence: 30 },
+        load: { lb: 30, gateway: 67, presence: 30 },
         traffic: [{ edge: ['gateway', 'presence'], kind: 'health' }],
       },
       {
@@ -177,7 +213,7 @@ export const chatMessaging: Design = {
           errorRate: '0.01%',
           healthy: '500 / 500',
         },
-        load: { gateway: 55, messages: 35 },
+        load: { gateway: 67, messages: 35 },
       },
       {
         title: 'Order and store before acking',
@@ -234,7 +270,7 @@ export const chatMessaging: Design = {
           errorRate: '0.01%',
           healthy: '500 / 500',
         },
-        load: { messages: 40, pubsub: 45, gateway: 55 },
+        load: { messages: 40, pubsub: 45, gateway: 67 },
       },
       {
         title: 'Push to online devices',
@@ -252,7 +288,7 @@ export const chatMessaging: Design = {
           errorRate: '0.01%',
           healthy: '500 / 500',
         },
-        load: { gateway: 55 },
+        load: { gateway: 67 },
       },
       {
         title: 'Notify offline devices',
@@ -275,9 +311,9 @@ export const chatMessaging: Design = {
       {
         title: 'Catch up on reconnect',
         narration:
-          'When a device comes back, it reads its inbox to find conversations with new messages and fetches each one after its last acked sequence.',
+          'When a device comes back, it reads its inbox, the latest sequence of each of its conversations, compares each with its own cursor and fetches every conversation that moved, after its last acked sequence.',
         tradeoff:
-          'Sequence cursors make catch-up exact on any number of devices: the cursor advances only to the highest sequence with no gap before it, a gap is fetched from the store, and anything at or below the cursor is dropped as a duplicate. The cost is storing a cursor per device per active conversation, and a burst of reads when many phones reconnect at once.',
+          'Sequence cursors make catch-up exact on any number of devices: the cursor advances only to the highest sequence with no gap before it, a gap is fetched from the store, and anything at or below the cursor is dropped as a duplicate. The cost is storing a cursor per device per active conversation, and a burst of reads when many phones reconnect at once. The inbox is read whole, in one strongly consistent query: a row is about 100 bytes and a user is in about 40 conversations, so a typical inbox costs one read unit, and a cap of 2,000 conversations per user bounds the worst at about 50. An index on the change time would return only what moved, but it would triple the cost of every inbox mark, and marks far outnumber reconnects.',
         nodes: ['devices', 'gateway', 'inbox', 'store'],
         travel: [],
         short: 'Catch up',
@@ -288,7 +324,7 @@ export const chatMessaging: Design = {
           errorRate: '0.01%',
           healthy: '500 / 500',
         },
-        load: { gateway: 55, inbox: 40, store: 45 },
+        load: { gateway: 67, inbox: 40, store: 45 },
       },
       {
         title: 'A zone of gateways fails',
@@ -335,7 +371,7 @@ export const chatMessaging: Design = {
           errorRate: '0.02%',
           healthy: '400 / 500',
         },
-        load: { lb: 40, gateway: 70, presence: 40, inbox: 45, store: 50 },
+        load: { lb: 40, gateway: 83, presence: 40, inbox: 45, store: 50 },
       },
     ],
   },
@@ -418,7 +454,7 @@ export const chatMessaging: Design = {
           from: 'gw',
           to: 'msg',
           label: 'forward',
-          note: 'The gateway applies rate limits and the size cap and decides nothing else about a message; it hands it to the stateless service that owns ordering.',
+          note: 'The gateway applies rate limits and the size cap and decides nothing else about a message; it hands it to the stateless service that owns ordering, on the instance that a hash of the conversation ID picks. That routing only keeps conflicts rare; the conditional write is what makes the order correct.',
         },
         {
           from: 'msg',
@@ -488,7 +524,7 @@ export const chatMessaging: Design = {
           from: 'gw',
           to: 'bob',
           label: 'push {seq: 42}',
-          note: 'The gateway writes the message down Bob’s socket, about a hundred milliseconds after Alice pressed send.',
+          note: 'The gateway writes the message down Bob’s socket, typically within a hundred milliseconds of the append.',
         },
         {
           from: 'bob',
@@ -669,7 +705,7 @@ export const chatMessaging: Design = {
           from: 'gw',
           to: 'msg',
           label: 'read Bob’s inbox',
-          note: 'The inbox lists conversations with new sequences: alice-bob is at 42.',
+          note: 'The inbox holds the latest sequence of each of Bob’s conversations, read in one query: alice-bob is at 42, above the laptop’s cursor of 41.',
         },
         {
           from: 'msg',
@@ -917,10 +953,10 @@ export const chatMessaging: Design = {
         },
       ],
       choice:
-        'Events. An edit or a delete is a new entry with its own sequence that points at the message it changes; devices apply it when they sync, and the original text is purged from the store in the same transaction as the event, so a crash cannot leave one without the other. Retention needs no tombstones: every message carries an expiry time and the store deletes it in the background some time after, while the conversation keeps a "retained from sequence N" watermark that a small job advances. History reads are clipped to the watermark, so a device that syncs later knows the gap is intentional.',
+        'Events. An edit or a delete is a new entry with its own sequence that points at the message it changes. Only the author may edit a message, and the author or a group admin may delete it, which the service checks before it sequences the event. Devices apply it when they sync, and the original text is purged from the store in the same transaction as the event, so a crash cannot leave one without the other. Retention needs no tombstones: every message carries an expiry time and the store deletes it in the background some time after, while the conversation keeps a "retained from sequence N" watermark that a small job advances. History reads are clipped to the watermark, so a device that syncs later knows the gap is intentional.',
     },
     {
-      question: 'What would we run each part on?',
+      question: 'Which store holds messages and inboxes?',
       options: [
         {
           name: 'Wide-column store, Cassandra style',
@@ -939,7 +975,7 @@ export const chatMessaging: Design = {
         },
       ],
       choice:
-        'A key-value store with conditional writes for messages and inboxes, an in-memory pub/sub such as Redis sharded by user for the channels, the phone platforms’ push services for notifications, and object storage for media. Any store with quorum replication and conditional appends fits the design; the choice is about operations and cost, not correctness.',
+        'A key-value store with conditional writes for messages and inboxes. Any store with quorum replication and conditional appends fits the design; the choice is about operations and cost, not correctness. Around it sit an in-memory pub/sub such as Redis sharded by user for the channels, the phone platforms’ push services for notifications, and object storage for media.',
     },
     {
       question: 'How do typing indicators and online status work?',
@@ -1066,7 +1102,7 @@ export const chatMessaging: Design = {
       {
         property: 'Durability',
         promise:
-          'A message shown as sent survives the loss of any single node. The ack is returned only after the append is replicated to a quorum of the conversation’s partition; a message still shown as pending carries no promise.',
+          'A message shown as sent survives the loss of any single node or zone. The ack is returned only after the append is replicated to a quorum of the conversation’s partition, whose replicas are spread over zones; a message still shown as pending carries no promise.',
       },
       {
         property: 'Ordering',
@@ -1076,7 +1112,7 @@ export const chatMessaging: Design = {
       {
         property: 'Send',
         promise:
-          'At least once from the client, made harmless by the pair of conversation and client message ID. That pair is a unique key written in the same atomic write as the message, so a retry returns the original sequence however late it arrives.',
+          'At least once from the client, made harmless by the pair of conversation and client message ID. That pair is a unique key written in the same atomic write as the message, so a retry returns the original sequence for as long as the message is retained; the key expires with it.',
       },
       {
         property: 'Delivery to devices',
@@ -1101,9 +1137,10 @@ export const chatMessaging: Design = {
       'Client message IDs are random and large enough not to collide within a conversation.',
       'Membership changes take a sequence number in the conversation like any message, so who should receive a given message is well defined.',
       'History is kept at least as long as a device may stay offline; a device that returns later than that does a full resync.',
+      'Across regions, the clocks of a conversation’s home and standby drift by less than the margin built into the lease, so a home that is cut off has stopped appending before the standby takes over.',
     ],
     doesNotGuarantee: [
-      'Delivery time. A couple of hundred milliseconds is typical for online devices and 500 ms for 99% of deliveries is an objective, not a promise; a lost publish is repaired by sync, seconds later.',
+      'Delivery time. Under a hundred milliseconds from the append is typical for online devices, and 500 ms for 99% of deliveries is an objective, not a promise; a lost publish is repaired by sync, seconds later.',
       'That order matches when people pressed send. Order is the order of arrival at the store, so a message from a slow network can land after one typed later.',
       'Any order across conversations, or between a message and its delivered and read marks, which are eventually consistent.',
       'That a platform push notification arrives. It is a best-effort hint to wake the app and never carries the only copy of a message.',
@@ -1164,7 +1201,7 @@ export const chatMessaging: Design = {
     {
       scenario: 'A zone is lost and a fifth of the gateways go with it.',
       impact:
-        'Millions of sockets drop. Messages for those users queue as unsynced inbox entries, presence shows them online until heartbeats expire, and a reconnect wave threatens the remaining gateways and the store.',
+        'Millions of sockets drop. Messages for those users wait in the store with their inboxes marked, presence shows them online until heartbeats expire, and a reconnect wave threatens the remaining gateways and the store.',
       detection:
         'A step drop in open connections, handshake queue time and failures on the remaining gateways, and the healthy gateway count.',
       recovery:
@@ -1184,8 +1221,9 @@ export const chatMessaging: Design = {
     assumptions: [
       '300M daily users, 50M devices connected at peak, and each user sends about 20 messages a day.',
       'A message is fanned out to 4 members on average across one-to-one chats and groups, counting the sender, whose other devices need it too. About 2.5 of their devices are online to receive it: people in an active conversation are connected far more often than the 1 in 6 average of 50M out of 300M.',
-      'A stored message is about 300 bytes with metadata. Media is uploaded straight to object storage with a signed URL, and the message carries only the reference.',
+      'A stored message is about 300 bytes with metadata, counting the small client message ID item kept beside it. Media is uploaded straight to object storage with a signed URL, and the message carries only the reference.',
       'A gateway runs at about 100K sockets, at about 20 KB of memory each, and can hold about 150K. Gateways are spread evenly over five zones, so the ones left after a zone loss can take its users. Peak traffic is twice the daily average.',
+      'A user is in about 40 conversations, capped at 2,000, and an inbox row is about 100 bytes.',
     ],
     estimates: [
       {
@@ -1204,6 +1242,16 @@ export const chatMessaging: Design = {
         math: '140K messages/s × 4 members = 560K/s, four times the send rate',
       },
       {
+        label: 'Delayed checks',
+        value: '~140K queue messages/s and ~560K cursor reads/s at peak',
+        math: '140K fan-outs/s × 1 check each; a check reads the device cursors of 4 members, 140K × 4 = 560K reads/s; a second check for every first, 140K more, is the worst case; at about 1,000 checks/s per task, about 140 push worker tasks',
+      },
+      {
+        label: 'Cursor updates',
+        value: 'up to ~350K device acks/s at peak, fewer writes after batching',
+        math: '140K × 2.5 online deliveries = 350K acks/s; the acks of one device in one conversation within a batch interval of a few seconds become one write',
+      },
+      {
         label: 'Gateways',
         value: '~500, with about 2 GB of socket state each',
         math: '50M sockets ÷ 100K per gateway = 500; 100K × 20 KB = 2 GB; after losing a zone of 100, 50M ÷ 400 = 125K each, under the 150K ceiling',
@@ -1214,6 +1262,11 @@ export const chatMessaging: Design = {
         math: '100 gateways × 100K = 10M sockets ÷ 400 gateways = 25K each if all return in one second; ÷ 60 s ≈ 420/s each',
       },
       {
+        label: 'Inbox reads in that wave',
+        value: '~170K inbox queries/s for a minute, about one read unit each',
+        math: '10M devices ÷ 60 s ≈ 170K/s; 40 rows × 100 B = 4 KB, one read unit; at the cap, 2,000 × 100 B = 200 KB ÷ 4 KB = 50 read units',
+      },
+      {
         label: 'Message storage',
         value: '~1.8 TB a day, ~2 PB a year replicated',
         math: '6B × 300 B = 1.8 TB/day; × 3 replicas = 5.4 TB/day × 365 ≈ 2 PB',
@@ -1221,8 +1274,8 @@ export const chatMessaging: Design = {
     ],
     implications: [
       'Connections, not requests, size the gateway tier: 500 machines that are mostly idle memory. That is why gateways do nothing but hold sockets, and ordering and storage live in a separate stateless service that can deploy without dropping them.',
-      'Each message is one append and four inbox marks and publishes, so the inbox store and pub/sub carry the highest request rates in the system. The append is not free either: it is a transaction of four items, and transactional writes cost double. An inbox mark must be a single cheap upsert of the latest sequence per user and conversation, never a copy of the message.',
-      'A group of a few hundred turns one send into a few hundred marks, about a hundred times the average. That is acceptable only because group size is capped; past that size, members pull.',
+      'Each message is one append and four inbox marks and publishes, so the inbox store, pub/sub and the cursor reads of the delayed check carry the highest request rates in the system, about 560K a second each. In write units the message table is larger still: an append is a transaction of four items, transactional writes cost double and clearing the marker is one more, so 140K × 9 = 1.26M a second. An inbox mark must be a single cheap upsert of the latest sequence per user and conversation, never a copy of the message.',
+      'A full group of 500 turns one send into 500 marks, over a hundred times the average. That is acceptable only because group size is capped; past that size, members pull.',
       '50M sockets with a 30 s heartbeat would be about 1.7M presence writes a second if each were forwarded, so heartbeats stop at the gateway, which refreshes presence for its users in batches.',
       'Typing events can match or exceed message traffic, so they are throttled per conversation, never stored and dropped first under load.',
       'A reconnect wave differs by a factor of 60 between everyone at once and jitter over a minute. Client backoff with jitter and handshake rate limits on gateways are part of the capacity plan, not a nicety.',
@@ -1238,7 +1291,7 @@ export const chatMessaging: Design = {
       {
         part: 'Load balancer',
         service: 'Network Load Balancer, TCP listener',
-        why: 'Layer 4 forwarding for long-lived sockets at low cost per connection; TLS terminates on the gateways so a socket is one TCP connection end to end.',
+        why: 'Layer 4 forwarding for long-lived sockets at low cost per connection; TLS terminates on the gateways so a socket is one TCP connection end to end. It closes a TCP flow that is idle for 350 s by default, and the 30 s heartbeat keeps every socket well inside that.',
         watch:
           'ActiveFlowCount (open sockets), NewFlowCount (a jump is a reconnect wave), HealthyHostCount and UnHealthyHostCount, PortAllocationErrorCount.',
       },
@@ -1259,14 +1312,14 @@ export const chatMessaging: Design = {
       {
         part: 'Message store',
         service: 'Amazon DynamoDB: conversation as partition key, sequence as sort key',
-        why: 'A conditional update of the conversation counter, a conditional put on the next sequence and the unique client message ID fit in one TransactWriteItems call, together with the pending fan-out marker. The marker is an item in this table under the conversation’s key, and a sparse index keyed by a bucket number lists the pending ones, so index writes spread over partitions and the sweeper reads only what is unfinished.',
+        why: 'A conditional update of the conversation counter, a conditional put on the next sequence and the unique client message ID fit in one TransactWriteItems call, together with the pending fan-out marker. The sort key carries a typed prefix, so the counter, the client message ID items and the markers sit in the conversation’s partition beside its messages. The marker is one of those items, and a sparse index keyed by a bucket number lists the pending ones, so index writes spread over partitions and the sweeper reads only what is unfinished.',
         watch:
           'SuccessfulRequestLatency, TransactionConflict, WriteKeyRangeThroughputThrottleEvents (writes throttled at a partition limit); custom: transactions cancelled by a failed condition on the counter item, read from the cancellation reasons (two writers), since ConditionalCheckFailedRequests is documented for single-item writes; Contributor Insights for hot conversations.',
       },
       {
         part: 'Inboxes',
         service: 'Amazon DynamoDB: user as partition key, conversation as sort key',
-        why: 'An inbox mark is a single upsert of the latest sequence per user and conversation, never a copy of the message, because this table takes four writes per send.',
+        why: 'An inbox mark is a single upsert of the latest sequence per user and conversation, never a copy of the message, because this table takes four writes per send. A reconnecting device reads its whole inbox in one query, bounded by the cap of 2,000 conversations per user; an index on the change time would triple the cost of every mark.',
         watch:
           'ConsumedWriteCapacityUnits, which follows four marks per send, and WriteKeyRangeThroughputThrottleEvents; custom: age of the oldest pending fan-out marker.',
       },
@@ -1317,6 +1370,7 @@ export const chatMessaging: Design = {
       'With client IP preservation turned off, a Network Load Balancer opens at most about 55K connections to each target IP and port. A gateway holds 100K sockets, 125K after a zone loss and up to 150K, so it either keeps client IP preservation on or registers on three ports, 165K, which covers the ceiling; watch the port allocation error metric.',
       'AWS WAF does not attach to a Network Load Balancer, so per-user rate limits and handshake limits live in the gateways, with AWS Shield covering network-level floods.',
       'The sparse index of pending markers is a global secondary index with the same limit of about 1,000 write units a second per partition. Every append puts a marker into it and the fan-out takes it out, about 280K index writes a second at the 140K peak, so it needs at least 280 buckets; run about 600, so each stays near half the limit. A throttled index throttles writes on the table, which here is the send, so the Hot partition alarm watches the index too.',
+      'These rates are far above the default DynamoDB quotas of 40,000 read and 40,000 write units per table: about 1.26M write units a second on the message table, 560K on inboxes and 560K cursor reads. The quotas are adjustable, so they are raised before launch and before each step in traffic, not during an incident.',
       'TransactWriteItems handles up to 100 items, so the conversation counter, the message, its unique client message ID and the pending marker go in one transaction, while the per-member inbox marks happen after it.',
       'A region with only three Availability Zones turns a zone loss into a third of the fleet: 50M ÷ 333 is right at the 150K ceiling. Run more gateways, or use a region with five or more zones.',
     ],
@@ -1431,10 +1485,10 @@ export const chatMessaging: Design = {
     mvp: 'A few servers that both hold WebSockets and handle messages, and one relational database. The messages table has unique keys on conversation with sequence and on conversation with client message ID, and the sequence is assigned in a transaction that locks the conversation row. Servers relay to each other through a simple pub/sub, and a reconnecting device asks for messages after its cursor in each of its conversations. No inbox, no presence service, no push sender beyond one call to the platform.',
     atScale: [
       'At 10x, deploys hurt first: every release of message logic drops every socket. Split thin gateways from a stateless message service, and add the per-user pub/sub channel so the service does not track gateways.',
-      'At 10x, the reconnect query over all of a user’s conversations gets expensive. Materialize it as the inbox, written at send time.',
+      'At 10x, the reconnect query over all of a user’s conversations gets expensive. Materialize it as the inbox, written at send time. That makes the append and the inbox mark two writes, so the pending fan-out marker and the sweeper arrive in the same step, with the delayed check that repairs a lost last publish.',
       'At 10x, abuse shows up: add per-user send rate limits and a size cap per message at the gateway, before the message service does any work. Spam scoring stays out of scope; if it is added later, it sits behind the message service.',
       'At 100x, one database cannot take the writes. Move messages to a store partitioned by conversation with conditional appends, shard pub/sub by user, and batch presence updates per gateway.',
-      'At 100x, failures are routine: add jittered reconnects, handshake rate limits, the fan-out sweeper, and spare gateway capacity for one zone.',
+      'At 100x, failures are routine: add jittered reconnects, handshake rate limits and spare gateway capacity for one zone.',
       'Across regions, devices connect to the nearest gateways, and each conversation is sequenced in one home region with an asynchronous standby, so order still comes from a single conditional write and a region loss costs minutes of sends and, until the region returns, the messages acked in its last seconds.',
     ],
     firstBottleneck:
