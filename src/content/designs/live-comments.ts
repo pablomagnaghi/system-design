@@ -229,7 +229,7 @@ export const liveComments: Design = {
       {
         title: 'One sequencer per shard orders and stores',
         narration:
-          'A sequencer function reads each of the 48 stream shards in order, one batch at a time per shard, so every video, whose records all sit on one shard, has exactly one writer. For each video in the batch it reads the newest block with a strongly consistent query, skips records that block already includes, and puts a comment key for each comment, recording only its source record, under a condition that the key does not exist or came from this same record. A key that exists from another record is Ana’s retry: that copy is dropped. Only then do the kept comments get the next seqs and become one block, written under a condition that no block with that firstSeq exists; once it is stored, each kept key gets its seq through an update conditioned on the same source, and a crash before that is repaired when the batch is retried.',
+          'A sequencer function reads each of the 48 stream shards in order, one batch at a time per shard, so every video, whose records all sit on one shard, has exactly one writer. For each video in the batch it reads the newest block with a strongly consistent query, skips records that block already includes, and puts a comment key for each comment, recording only its source record, under a condition that the key does not exist or came from this same record. A key that exists from another record is Ana’s retry: that copy is dropped. Only then do the kept comments get the next seqs and become one block, written under a condition that no block with that firstSeq exists; once it is stored, each kept key gets its seq through an update conditioned on the same source and the block’s minute index item is put, both before the video’s next block; a crash before that leaves this block the video’s newest, and the retried batch, which skips its records as stored, redoes both from the block’s own entries.',
         tradeoff:
           'A counter per video would make the busiest video’s every comment a write to one item. One writer per shard and one block per video per batch, or one per 100 entries when a batch holds more, turn about 1,000 comments a second into about 10 block writes of 20 KB, 200 write units a second on the video’s partition. The cost is two key writes per comment, the dedupe put and the seq, and a newest-block read per batch. The conditional put is the fence: if two invocations ever race on one video, only one block gets that firstSeq and the other rereads.',
         nodes: ['stream', 'sequencer', 'store'],
@@ -639,7 +639,7 @@ export const liveComments: Design = {
           from: 'seq',
           to: 'comments',
           label: 'PutItem block (v42, 90,201..90,240) IF attribute_not_exists(firstSeq)',
-          note: '40 kept entries, given their seqs only now that the drops are known, 0.4 seconds after the previous block, so 4 of them are shown under the sample, with createdAt, the video offset and the records it covers, closed at a record boundary. If the condition fails, another writer got there; the sequencer reads the newest block again and starts over, up to 3 times, then fails the batch. Once the put succeeds, it sets each kept key’s seq with an UpdateItem conditioned on the same source; a crash before that is repaired by the batch retry, which redoes it.',
+          note: '40 kept entries, given their seqs only now that the drops are known, 0.4 seconds after the previous block, so 4 of them are shown under the sample, with createdAt, the video offset and the records it covers, closed at a record boundary. If the condition fails, another writer got there; the sequencer reads the newest block again and starts over, up to 3 times, then fails the batch. Once the put succeeds, and before the video’s next block, it sets each kept key’s seq with an UpdateItem conditioned on the same source and puts the minute index item if the block opens a minute; a crash before that is repaired by the batch retry, which finds this block newest and redoes both from its entries.',
         },
         {
           from: 'seq',
@@ -658,7 +658,7 @@ export const liveComments: Design = {
           from: 'seq',
           to: 'seq',
           label: 'crash before the publish: the same batch again',
-          note: 'The newest block now covers r…917, so every v42 record is skipped as stored, and the sequencer republishes that newest block and puts its minute index item again, which its condition makes harmless. Servers that already had the message drop the repeat by seq. Had the batch written several blocks for v42, only the newest is republished and servers read the earlier ones from the store as a gap.',
+          note: 'The newest block now covers r…917, so every v42 record is skipped as stored, and the sequencer sets the seqs of that newest block’s keys again under their source condition, puts its minute index item again, which its condition makes harmless, and republishes it. Servers that already had the message drop the repeat by seq. Had the batch written several blocks for v42, only the newest is republished and servers read the earlier ones from the store as a gap; the earlier blocks’ keys and minute index items were finished before the next block was written.',
         },
       ],
     },
@@ -1282,7 +1282,7 @@ export const liveComments: Design = {
       impact: 'Viewers do not see that block until the batch is retried, about a second.',
       detection: 'Lambda Errors; IteratorAge rises for a moment.',
       recovery:
-        'The event source mapping hands the same batch back. The newest block already covers those records, so they are skipped, the block is published again and its minute index item is put again under its condition, which changes nothing; servers that had the message drop it by seq.',
+        'The event source mapping hands the same batch back. The newest block already covers those records, so they are skipped, its keys’ seqs are set again from its entries, its minute index item is put again under its condition, which changes nothing, and the block is published again; servers that had the message drop it by seq.',
     },
     {
       scenario:
