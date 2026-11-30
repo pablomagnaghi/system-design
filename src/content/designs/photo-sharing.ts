@@ -4,7 +4,7 @@ export const photoSharing: Design = {
   slug: 'photo-sharing',
   title: 'Photo sharing',
   summary:
-    'Let 100 million daily users post photos that their followers see in a scrolling feed: upload straight to storage and publish only after every original is stored and every variant written, by conditional writes on one post item, fan post ids out to followers with a follower-count threshold that leaves large accounts to read time, page each feed with a cursor that never shifts, serve every image from a CDN with a shield, and remove a deleted post from feeds within seconds and from edge caches within a day.',
+    'Let 100 million daily users post photos that their followers see in a scrolling feed: upload straight to storage and publish only after every original is stored and every variant written, by conditional writes on one post item, fan post ids out to followers with a follower-count threshold that leaves large accounts to read time, page each feed with a cursor that never shifts, serve every image from a CDN with a shield, and remove a deleted post from feeds within seconds and from CloudFront caches within about a day per cache layer.',
   minutes: 16,
   difficulty: 'Medium',
   requirements: {
@@ -20,7 +20,7 @@ export const photoSharing: Design = {
       '2 billion feed pages a day, about 46,000 a second at peak, and about 550,000 image requests a second at peak, almost all answered by the CDN.',
       'Durability: a post publishes only after S3 has stored every original, which it keeps in at least three Availability Zones, and every variant; a published post never points to a missing file.',
       'Publishing: 99% of posts visible within 30 seconds of the app finishing its uploads, over 28 days.',
-      'Fan-out: 99% of fan-out jobs, each up to 1,000 followers, written within 60 seconds of the post publishing, over 28 days. Every follower gets each post at least once, made harmless by the post id in the feed key.',
+      'Fan-out: 99% of fan-out jobs, each up to 1,000 followers, written within 60 seconds of the post publishing, over 28 days. Every push follower gets each post in its feed at least once, made harmless by the post id in the feed key; pull followers read it at feed time within about 30 seconds.',
       'Feed API: 99.9% of pages answered within 300 ms and without a 5xx, over 28 days. App API: 99.9% within 500 ms and without a 5xx.',
       'Images: 99.9% of image requests answered without a 5xx, over 28 days.',
       'Deletion: a deleted post leaves every feed within about 10 seconds, its files are removed from storage within minutes, and CloudFront caches stop serving it within about a day per cache layer, or as soon as the invalidation completes for a takedown.',
@@ -77,7 +77,7 @@ export const photoSharing: Design = {
       method: 'POST',
       path: '/posts',
       description:
-        'Body: clientPostId, caption and, per photo, the content type and size. Creates the post as uploading with an upload deadline an hour away, under a condition that it does not exist, and returns one presigned POST per photo, bound to its key, its content type and a size of at most 20 MB, valid for the shorter of 15 minutes and the time left before the deadline. A retry with the same clientPostId finds the same post and returns fresh signatures while it is still uploading and its deadline has not passed; after that it answers 410. Once TTL has removed the item, the same clientPostId creates a fresh post, which is harmless because it gets new photo ids.',
+        'Body: clientPostId, caption and, per photo, the content type and size. Creates the post as uploading with an upload deadline an hour away, under a condition that it does not exist, and returns one presigned POST per photo, bound to its key, its content type and a size of at most 20 MB, valid for the shorter of 15 minutes and the time left before the deadline. A retry with the same clientPostId finds the same post: while it is still uploading and its deadline has not passed it returns fresh signatures, once the post has left uploading it returns its status, and for a post still uploading past its deadline it answers 410. Once TTL has removed the item, the same clientPostId creates a fresh post, which is harmless because it gets new photo ids.',
     },
     {
       method: 'POST',
@@ -114,6 +114,18 @@ export const photoSharing: Design = {
       path: '/feed?cursor={cursor}',
       description:
         'Ten posts older than the cursor, each with author, caption and, per photo, width, height, placeholder colour and the CDN URL of each size, plus the next cursor. No cursor means the newest.',
+    },
+    {
+      method: 'GET',
+      path: '/users/{userId}',
+      description:
+        'Profile: handle, display name, avatar, the following count and the sum of the 16 follower count slots, read with one query of the counts table.',
+    },
+    {
+      method: 'GET',
+      path: '/users/{userId}/posts?cursor={cursor}',
+      description:
+        'Ten of the account’s published posts older than the cursor, newest first, from the by-author index on pubKey, in the same shape and with the same kind of cursor as a feed page.',
     },
     {
       method: 'internal',
@@ -454,9 +466,9 @@ export const photoSharing: Design = {
       {
         title: 'Images from the edge, misses through one shield',
         narration:
-          'The app loads each chosen size from the nearest CDN edge, about 12 images a page and 550,000 requests a second at peak. The cache key is the path alone: no query string, cookie or header, so each file is one cached object. A miss at an edge goes to a regional shield, and only the shield reads the variants bucket, which nothing else can read. Files carry a one-year max-age for phones, and the cache policy keeps them at most a day in each CloudFront cache layer, so about 2% of requests, 11,000 a second, reach the bucket.',
+          'The app loads each chosen size from the nearest CDN edge, about 12 images a page and 550,000 requests a second at peak. The cache key is the path alone: no query string, cookie or header, so each file is one cached object. A miss at an edge goes to a regional shield, and only the shield reads the variants bucket, which nothing else can read. Files carry a one-year max-age for phones, and the cache policy keeps them at most a day in each CloudFront cache layer, and the plan assumes that about 2% of requests, 11,000 a second, reach the bucket.',
         tradeoff:
-          'Without the shield each of hundreds of edge locations misses on its own and the bucket serves every one. The shield adds a hop on a miss and collapses the rest into one read per object per day. The one-day limit at the edge is the price of being able to delete: a file that never expired could only be removed by an invalidation.',
+          'Without the shield every regional cache misses on its own, after the edge locations in front of it, and the bucket serves each of those misses. The shield adds a hop on a miss and collapses the rest into one read per object per day. The one-day limit at the edge is the price of being able to delete: a file that never expired could only be removed by an invalidation.',
         nodes: ['viewer', 'cdn', 'variants'],
         travel: [
           ['viewer', 'cdn', 'images'],
@@ -529,7 +541,7 @@ export const photoSharing: Design = {
           to: 'posts',
           label:
             'PutItem p9 = hash(ana, c41) {uploading, waiting {f1, f2}, expiresAt now + 1 h} IF attribute_not_exists(postId)',
-          note: 'A retry fails the condition, reads p9 and, if it is still uploading and expiresAt is later than now, signs fresh forms for the same keys, each expiring at the earlier of 15 minutes and expiresAt; past the deadline it answers 410. The photo ids are random 128-bit values.',
+          note: 'A retry fails the condition, reads p9 and, if it is still uploading and expiresAt is later than now, signs fresh forms for the same keys, each expiring at the earlier of 15 minutes and expiresAt; if it has left uploading the retry returns its status, and if it is still uploading past the deadline it answers 410. The photo ids are random 128-bit values.',
         },
         {
           from: 'api',
@@ -707,7 +719,7 @@ export const photoSharing: Design = {
           from: 'resizer',
           to: 'queue',
           label: 'S3 answers 503 to a third job: ChangeMessageVisibility 30 s, tries − 1',
-          note: 'A caught dependency error gives the try back and returns the job with a delay of 30 seconds, doubling to 15 minutes. After 20 receives, about 4 hours, it moves to the dead-letter queue, inside the post’s one-day deadline for a redrive.',
+          note: 'A caught dependency error gives the try back, sets the delay with ChangeMessageVisibility, 30 seconds doubling to 15 minutes, and ends the invocation with an error, so that Lambda leaves the message in the queue. After 20 receives, about 4 hours, it moves to the dead-letter queue, inside the post’s one-day deadline for a redrive.',
         },
       ],
     },
@@ -821,7 +833,7 @@ export const photoSharing: Design = {
           from: 'worker',
           to: 'followers',
           label: 'Query ana, sort key between push#0 and push#5555…, Limit 1,000',
-          note: 'About 770 push followers in this range. A range with more than 1,000 is paged inside the same job.',
+          note: 'About 770 push followers in this range. A range with more than 1,000 is paged inside the same job. The read is eventually consistent: an edge committed a moment before it and not yet visible is covered by that follow’s backfill.',
         },
         {
           from: 'worker',
@@ -1157,7 +1169,7 @@ export const photoSharing: Design = {
         },
       ],
       choice:
-        'The DynamoDB table. "Every follower gets each post at least once" needs an add that survives once acknowledged, and the table gives that plus the cursor in its sort key. Entries expire after 30 days through TTL, which uses no write capacity. A feed holds about 150 entries over 30 days, about 15 KB. Writes peak at about 59,000 a second with backfills, against a table warmed to 100,000 and a quota raised to 150,000.',
+        'The DynamoDB table. "Every push follower gets each post in its feed at least once" needs an add that survives once acknowledged, and the table gives that plus the cursor in its sort key. Entries expire after 30 days through TTL, which uses no write capacity. A feed holds about 150 entries over 30 days, about 15 KB. Writes peak at about 59,000 a second with backfills, against a table warmed to 100,000 and a quota raised to 150,000.',
     },
     {
       question: 'How do we store the follow graph, and keep counts right?',
@@ -1206,7 +1218,7 @@ export const photoSharing: Design = {
         },
       ],
       choice:
-        'The cursor. The feed table’s sort key is publishedAt#postId, the by-author index of large accounts uses the same key, so both merge in one order and the cursor works across them. A page queries 15 keys below the cursor and returns 10 published posts, which covers a few deleted ones; a dropped post is replaced by reading the 11th in a second BatchGetItem, which is rare and not priced, and the next cursor is the last key returned. Pull to refresh asks for keys above the newest one shown. A fan-out job that runs late writes the post at its publish time, which can be below where a reader has scrolled; the design accepts that rather than sorting by arrival.',
+        'The cursor. The feed table’s sort key is publishedAt#postId, the by-author index of large accounts uses the same key, so both merge in one order and the cursor works across them. A page queries 15 keys below the cursor and returns 10 published posts, which covers a few deleted ones; a dropped post is replaced by reading the 11th in a second BatchGetItem, which is rare and not priced, and the next cursor is the last key returned. A page whose 15 keys leave fewer than 10 published posts, with more than 5 of them dead, repeats the query from the last key read. Pull to refresh is a request with no cursor, which returns the newest page. A fan-out job that runs late writes the post at its publish time, which can be below where a reader has scrolled; the design accepts that rather than sorting by arrival.',
     },
     {
       question:
@@ -1373,6 +1385,7 @@ export const photoSharing: Design = {
     assumes: [
       'DynamoDB applies a conditional write or a transaction atomically and applies writes to one item one at a time; its streams hold every write once, in order per item, for 24 hours, and TTL deletes appear in them as service deletions.',
       'S3 stores an uploaded object across at least three Availability Zones before it answers, and a read after a successful write sees the object.',
+      'The by-author index is eventually consistent and normally a fraction of a second behind the table, less than the relay and the queue take to start a backfill, so a backfill sees the posts published before its follow.',
       'CloudFront keeps no object longer than the cache policy’s maximum TTL, and completes the invalidations it accepts.',
       'User ids are random 64-bit numbers, so equal ranges of ids hold about equal numbers of followers.',
       'Server clocks agree within a second. publishedAt orders posts and checks deadlines; a second of skew only reorders posts published within that second.',
@@ -1382,7 +1395,7 @@ export const photoSharing: Design = {
       'Recalling an image already on a phone, or, for an ordinary delete, from an edge before its one-day limit. The limit applies to each CloudFront cache layer (Origin Shield, regional cache, edge), and a layer that refilled from the one behind it late in that copy’s day can keep it up to its own day, so a copy can outlive a delete by up to about a day per layer.',
       'A time bound on a takedown beyond the invalidation’s completion, which CloudFront reports but this design does not bound.',
       'Posts older than 30 days in the feed: entries expire.',
-      'That a post fanned out late appears at the top: it is written at its publish time, so a reader who already scrolled or refreshed past that time sees it only further down.',
+      'That a post fanned out late appears at the top: it is written at its publish time, so a reader who already scrolled or refreshed past that time sees it only further down. Nor that a large account’s post is on a page read before it entered that task’s 30-second list: a reader who paged below its publish time meanwhile sees it only on a later read from the top.',
       'That an unfollowed account’s post being fanned out in the same seconds as the unfollow stays out of the feed, or that a quick unfollow and refollow keeps the backfilled posts: the cleanup and the backfill are jobs that can run in either order.',
       'A healthy photo whose function dies three times after its decode began for reasons unrelated to the file, or whose try could not be given back because DynamoDB was failing: it is marked failed and the app offers to post again.',
       'Publishing a post whose processing is stopped for more than a day, for example by a resizer outage longer than its deadline: GET /posts answers failed once expiresAt has passed, and its files are purged after the TTL delete.',
@@ -1433,7 +1446,7 @@ export const photoSharing: Design = {
     {
       scenario: 'A stream record makes the relay throw on every try.',
       impact:
-        'That one change is skipped after two tries inside the function: its resize jobs, its fan-out or its purge wait. Other records go on. If every record throws, the whole batch fails and the shard waits instead.',
+        'That one change is skipped after two tries inside the function: its resize jobs, its fan-out or its purge wait. Other records go on. If two or more records of a batch throw, the whole batch fails and the shard waits instead.',
       detection:
         'Work parked: a ticket for any parked record, a page for more than 5 in 5 minutes.',
       recovery:
@@ -1501,11 +1514,11 @@ export const photoSharing: Design = {
     assumptions: [
       '300 million accounts, 100 million active a day. 10 million posts a day with 1.5 photos on average, 15 million photos.',
       'Posting peaks at 3 times its average, feed reading at 2 times.',
-      'Originals are about 2.4 MB after the app shrinks them, at most 20 MB. Variants are about 30 KB, 150 KB and 420 KB, 600 KB together. A post item is under 4 KB, a feed entry about 100 bytes.',
+      'Originals are about 2.4 MB after the app shrinks them, at most 20 MB. Variants are about 30 KB, 150 KB and 420 KB, 600 KB together. A post item is under 4 KB with 10 photos and under 3 KB for a typical post of one or two, the size its writes and storage are priced at; a feed entry is about 100 bytes.',
       'Each active user reads 20 pages a day of 10 posts, and the app loads about 12 images per page, 100 KB on average. A reader gets about 5 new entries a day, so most pages are re-reads of the top of the feed and of older posts, not new posts.',
       'Accounts have 150 followers on average. 20 million follows and 10 million unfollows a day. 100,000 deletes and 10,000 takedowns a day.',
       'Planning figures, to confirm with a load test: 1.5 s per photo for a resizer of 2,048 MB; 5 ms of CPU per feed page; 500 requests a second per App API task of 1 vCPU; 1,000 feed writes a second per fan-out worker; half of author lookups hit the task cache.',
-      'The CDN answers 90% of requests at the edge and 80% of the rest at the shield.',
+      'The CDN answers 90% of requests at the edge and 80% of the rest at the shield. Both shares are planning assumptions, separate from the shield’s one-day limit, which is what bounds the bucket to about one read per file per day.',
     ],
     estimates: [
       {
@@ -1735,7 +1748,7 @@ export const photoSharing: Design = {
     ],
     limits: [
       'S3 supports at least 3,500 PUT/COPY/POST/DELETE or 11,000 GET/HEAD requests a second per partitioned prefix and scales a prefix gradually, answering 503 Slow Down meanwhile; a slash means nothing to it, so keys spread by the random photo id after each size prefix.',
-      'A presigned request signed with temporary credentials expires when they do, whatever its own expiry; ECS task role credentials rotate every 1 to 6 hours. A POST policy’s content-length-range refuses a file outside its range; a presigned PUT can at most pin one exact length.',
+      'A presigned request signed with temporary credentials expires when they do, whatever its own expiry; ECS task role credentials typically rotate every 1 to 6 hours. A POST policy’s content-length-range refuses a file outside its range; a presigned PUT can at most pin one exact length.',
       'S3 Standard-IA and Glacier Instant Retrieval bill objects under 128 KB as 128 KB and have minimum storage durations of 30 and 90 days. Lifecycle rules do not transition objects under 128 KB by default, and each transition is billed as a request.',
       'CloudFront defaults are 150 Gbps and 250,000 requests a second per distribution, both adjustable. Invalidations take up to 150 paths or tags a second and one wildcard a second; the first 1,000 paths a month are free, and a tag or a wildcard counts as one path. A repeated CreateInvalidation with the same CallerReference and paths returns the first one.',
       'CloudFront caches an object for the lesser of its max-age or s-maxage and the cache policy’s maximum TTL, and browsers follow max-age. A tag invalidation needs CacheTagConfig on the distribution; a cached object keeps at most 50 tags.',
