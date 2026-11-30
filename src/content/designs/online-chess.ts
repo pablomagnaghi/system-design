@@ -19,7 +19,7 @@ export const onlineChess: Design = {
     ],
     nonFunctional: [
       'Peak: 1 million games at once, 2 million players in games, 500,000 spectators (the hottest game has 100,000), 100,000 moves a second and 1,667 games starting a second. About 86 million games a day.',
-      'Moves: 99.9% acknowledged to the mover within 250 ms of reaching the gateway, over 28 days; usually about 25 ms. The opponent and the spectators are sent the move in the same instant as the acknowledgment.',
+      'Moves: 99.9% acknowledged to the mover within 250 ms of reaching the gateway, over 28 days; about 25 ms at p95. The opponent and the spectators are sent the move in the same instant as the acknowledgment.',
       'An acknowledged move is durable: the owner acknowledges it only after DynamoDB has stored it, and DynamoDB stores a table’s data in several Availability Zones before it answers. An acknowledged move survives the loss of its owner server or of a zone.',
       'One owner per game, fenced by an epoch on the game’s item that every write checks. Moves apply in ply order, each once in effect, made harmless by the ply number and a move id chosen by the client.',
       'When an owner server dies, its games accept moves again 12 to about 21 seconds later; after the loss of a zone, within about 30 seconds.',
@@ -45,7 +45,7 @@ export const onlineChess: Design = {
     {
       name: 'Seek',
       description:
-        'A player waiting for a game, in the pools cache: a member of the pool’s sorted set, scored by rating and named by player id, the time the seek started and the rating deviation; and a hash per player with the pool, the gateway that holds the socket, the status (waiting, paired, ready or expired), and the game id and colour once paired; ready is set only by the script that also removes the pair from the pending list, and only while it is there. The matchmaker deletes a ready or expired hash when the gateway confirms, in its next status call, that it told the app.',
+        'A player waiting for a game, in the pools cache: a member of the pool’s sorted set, scored by rating and named by player id, the time the seek started and the rating deviation, a string that is the seek id; and a hash per player with the pool, the gateway that holds the socket, the status (waiting, paired, ready or expired), and the game id and colour once paired; ready is set only by the script that also removes the pair from the pending list, and only while it is there. The matchmaker deletes a ready or expired hash when the gateway confirms, in its next status call, that it told the app. Every hash also expires 10 minutes after its seek was made, a backstop for a gateway that dies before confirming.',
     },
     {
       name: 'Game',
@@ -337,7 +337,7 @@ export const onlineChess: Design = {
       {
         title: 'The owner dies',
         narration:
-          'A game server stops, holding 15 slots and about 14,650 games. Its lease runs out 10 to 15 seconds later, and 2 seconds after that its slots can be claimed: other servers each claim one with a conditional write that names the dead owner, raise the slot epoch, list the slot’s active games from a sparse index and take each game by raising its epoch with a consistent read and a conditional write. The side to move is charged up to the dead owner’s last lease renewal and its clock restarts. Gateways see the new owners at their next directory read and send the hellos again. Had the old server only been paused, its next write would fail on the epoch, and it would drop the game.',
+          'A game server stops, holding 14 or 15 slots and about 14,500 games. Its lease runs out 10 to 15 seconds later, and 2 seconds after that its slots can be claimed: other servers each claim one with a conditional write that names the dead owner, raise the slot epoch, list the slot’s active games from a sparse index and take each game by raising its epoch with a consistent read and a conditional write. The side to move is charged up to the dead owner’s last lease renewal and its clock restarts. Gateways see the new owners at their next directory read and send the hellos again. Had the old server only been paused, its next write would fail on the epoch, and it would drop the game.',
         tradeoff:
           'A standby per game would fail over in a second and double the memory and the traffic for a rare event. Rebuilding from the item costs a read and a write per game and the 12 to about 21 seconds of the lease. The lease only says who should own a slot; the epoch on each game’s item is what stops two owners, because DynamoDB checks it at the moment of every write, which no clock can do.',
         nodes: ['gateway', 'server', 'games'],
@@ -927,7 +927,7 @@ export const onlineChess: Design = {
         'A sorted set per time control, scored by rating, which is a band that moves with each player instead of a fixed one. A window of ±50, or ±150 while the rating deviation is above 110, grows by 50 every 2 seconds to ±500 at 18 seconds, and from 20 seconds any rating will do. A pass every 500 ms pairs oldest first, each seek with the closest rating inside the wider of the two windows. About 10,000 seeks wait at peak, 3 seconds on average; a pass drops any seek older than 5 minutes and marks its hash expired, and the gateway tells the app.',
     },
     {
-      question: 'How do we keep a player out of two games, and a pair from getting lost?',
+      question: 'How do we keep one seek out of two games, and a pair from getting lost?',
       options: [
         {
           name: 'Read both seeks, then remove them one by one',
@@ -1095,7 +1095,7 @@ export const onlineChess: Design = {
         },
       ],
       choice:
-        'One timer per game on its owner: the earliest of the side to move’s flag time (remaining time plus allowance), its abandonment deadline if it is disconnected (60 seconds), and the first-move deadline (30 seconds after the owner took the game for White, 30 seconds after White’s first move for Black). A move and the timer are handled one after the other, so a move that arrived in time is processed first. The result is written IF epoch = mine AND seq = n AND status = active, so one way of ending wins and a displaced owner cannot end the game. When both players are away only the side to move’s timers run, so that side loses. A game with fewer than two plies is canceled unrated. A new owner rebuilds the timer from the item when it takes the game, and players it has not heard from count as disconnected from that moment.',
+        'One timer per game on its owner: the earliest of the side to move’s flag time (remaining time plus allowance), its abandonment deadline if it is disconnected (60 seconds, counted from the later of the disconnect and the start of its turn), and the first-move deadline (30 seconds after the owner took the game for White, 30 seconds after White’s first move for Black). A move and the timer are handled one after the other, so a move that arrived in time is processed first. The result is written IF epoch = mine AND seq = n AND status = active, so one way of ending wins and a displaced owner cannot end the game. When both players are away only the side to move’s timers run, so that side loses. A game with fewer than two plies is canceled unrated. A new owner rebuilds the timer from the item when it takes the game, and players it has not heard from count as disconnected from that moment.',
     },
     {
       question: 'How are ratings updated once per game?',
@@ -1193,7 +1193,7 @@ export const onlineChess: Design = {
       {
         property: 'Pairing',
         promise:
-          'A seek is removed from its pool at most once, together with its partner, by one script; a player cannot be paired twice from one seek, and a player has one open seek at a time. A pairing whose game item was not put is finished by any later pass after 2 seconds, and the game id derived from the two seeks makes that repeat put nothing new.',
+          'A seek is removed from its pool at most once, together with its partner, by one script, so while the pools node does not fail over a player cannot be paired twice from one seek; a player has one open seek at a time. A pairing whose game item was not put is finished by any later pass after 2 seconds, and the game id derived from the two seeks makes that repeat put nothing new.',
       },
       {
         property: 'Ownership',
@@ -1245,7 +1245,7 @@ export const onlineChess: Design = {
       'The chess rules code on the owner is correct; client and server share it for showing legal moves.',
     ],
     doesNotGuarantee: [
-      'Seeks and fresh pairings across a failover of the pools cache, whose replication is asynchronous. A lost seek is made again by the app; a game item left without players is adopted by the sweep within about a minute and canceled unrated 30 seconds later, and its two players have seeked again by then.',
+      'Seeks and fresh pairings across a failover of the pools cache, whose replication is asynchronous. A lost seek is made again by the app; a game item left without players is adopted by the sweep within about a minute and canceled unrated 30 seconds later, and its two players have seeked again by then. A failover can also bring back a seek whose player was already told of their game: a later pass can pair it again, and the opponent in that second game waits for a first move for 30 seconds before it is canceled unrated.',
       'A short wait or a close rating in a rare pool or at the ends of the rating range. From 20 seconds any rating in the pool will do, and a pool with one seek pairs no one.',
       'A seek of a player whose gateway died and who did not come back: it stays in the pool until a pass drops it at 5 minutes, and an opponent paired with it waits for a first move for 30 seconds before the game is canceled.',
       'A rating fresh to the last game: a seek made a second or two after a game ends can use the rating from before it.',
@@ -1261,7 +1261,7 @@ export const onlineChess: Design = {
   },
   failures: [
     {
-      scenario: 'A game server dies, holding about 14,650 games (15 slots).',
+      scenario: 'A game server dies, holding about 14,500 games (14 or 15 slots).',
       impact:
         'Its games accept no moves for 12 to about 21 seconds. Players keep their sockets and see the game reconnecting. Every acknowledged move is in the items.',
       detection:
@@ -1316,7 +1316,7 @@ export const onlineChess: Design = {
       detection:
         'The ElastiCache failover event through SNS; Pairing late if the pause is long; GamesStarted drops.',
       recovery:
-        'The matchmaker finds the lost seeks’ hashes gone when gateways ask for their status, and the apps seek again. Games put for pairings whose status was lost are adopted by the sweep and canceled unrated after 30 seconds.',
+        'The matchmaker finds the lost seeks’ hashes gone when gateways ask for their status, and the apps seek again. Games put for pairings whose status was lost are adopted by the sweep and canceled unrated after 30 seconds. A seek that comes back after its player was told can be paired again; that second game gets no first move and is canceled unrated the same way.',
     },
     {
       scenario: 'The rater throws on one game’s record every time.',
@@ -1419,7 +1419,7 @@ export const onlineChess: Design = {
       {
         label: 'Failover of one server',
         value: 'about 14,500 games, moving again 12 to about 21 seconds after it stops',
-        math: 'Lease runs out 15 s after the last renewal, so 10 to 15 s after the server stops; claims wait 2 s, scans every 2 s: claimed at 12 to 19 s. Taking 977 games at 1,000/s ≈ 1 s, and gateways read the directory within 2 s of the claim: 12 to about 21 s.',
+        math: 'Lease runs out 15 s after the last renewal, so 10 to 15 s after the server stops; claims wait 2 s, scans every 2 s: claimed at 12 to 19 s. Taking 977 games at 1,000/s ≈ 1 s, and gateways read the directory within 2 s of the claim: 12 to about 21 s. 12 s is the earliest case: a renewal due just as the server stopped, a scan and a directory read right at the claim, and a game taken first.',
       },
       {
         label: 'Hottest game',
@@ -1438,7 +1438,7 @@ export const onlineChess: Design = {
       },
       {
         label: 'Pools node',
-        value: 'about 27,000 commands a second',
+        value: 'about 27,000 key operations a second',
         math: 'Status checks for 10,000 waiting × 2/s = 20,000 hash reads, batched by the matchmaker per gateway in one script that also deletes the ready and expired hashes the gateway confirmed; seeks 3,333; pair and ready scripts 2 × 1,667; pool reads 8 × 2/s of about 1,250 members each.',
       },
       {
@@ -1468,7 +1468,7 @@ export const onlineChess: Design = {
       'Game servers are 69 where 40 would do and gateways 165 where 100 would, so a zone can go. Deploys never lower capacity: both services start new tasks first, at most 110% of their count, which is 6 game servers and 16 gateways at a time. A new game server is ready once it runs, because it loads a game only when it takes a slot.',
       'A deploy of game servers hands slots over instead of failing them: on SIGTERM a server stops taking frames for one slot at a time, waits for its writes, records the handoff time and releases the slot, about 3 seconds each and 45 for 15 slots, inside the 120-second stop timeout. Each game pauses 2 or 3 seconds once, and the side to move is charged up to the handoff time. 12 rounds take about 20 minutes.',
       'A gateway deploy or crash costs each of its players a reconnect of up to about 5 seconds, which the clock charges to the player on move; that is the price of keeping gateways stateless.',
-      'Matchmaking is small, 27,000 commands a second on one node, and it is on one node on purpose: one script can then move a seek between pools.',
+      'Matchmaking is small, 27,000 key operations a second on one node, and it is on one node on purpose: one script can then move a seek between pools.',
     ],
   },
   infrastructure: {
@@ -1480,7 +1480,7 @@ export const onlineChess: Design = {
         part: 'Front door',
         service:
           'One Application Load Balancer with AWS WAF, idle timeout 60 s, with two target groups: /play to the gateways (deregistration delay 30 s) and /api to the API; 12,000 load balancer capacity units reserved for the evening peak, lowered with traffic outside it',
-        why: 'Upgrades sockets natively and keeps them open to a gateway. WAF holds the rate rules per address and per account, set above what a zone’s reconnect needs. One load balancer serves both because one objective covers both.',
+        why: 'Upgrades sockets natively and keeps them open to a gateway. WAF holds the rate rules per address, set above what a zone’s reconnect needs; it knows nothing of accounts, so a limit per account is checked by the gateways and the API, which read the token. One load balancer serves both because one objective covers both.',
         watch:
           'RequestCount, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count, ActiveConnectionCount, NewConnectionCount and HealthyHostCount per target group; WAF BlockedRequests.',
       },
