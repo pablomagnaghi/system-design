@@ -6,10 +6,10 @@ export const newsAggregator: Design = {
   summary:
     'Collect fresh articles from 50,000 known publisher feeds within minutes: poll each feed at its own pace inside a budget per publisher, take pushes where offered, store each article once under a hash of its canonical URL, fold syndicated copies and cluster coverage into stories through a search index, rebuild 500 ranked pages a minute as files behind a CDN, and check every listed article against the table on each build, so a retraction leaves every page within minutes.',
   difficulty: 'Medium',
-  minutes: 16,
+  minutes: 18,
   requirements: {
     functional: [
-      'Ingest new articles from a curated list of 50,000 publisher feeds, each polled at a pace that follows how often it publishes, and from the 5,000 feeds whose publishers push to us.',
+      'Ingest new articles from a curated list of 50,000 publisher feeds, each polled at a pace that follows how often it publishes; 5,000 of them also push to us.',
       'Treat the same article seen again, through another poll, a push or a different link, as one article, and fold syndicated copies of a wire story into the original.',
       'Group the coverage of one event by many outlets into one story. Each article belongs to at most one story at a time.',
       'Show ranked stories on 500 pages, one per category and region, each linking out to the publishers, and a story page that lists its articles by outlet.',
@@ -50,7 +50,7 @@ export const newsAggregator: Design = {
     {
       name: 'Article',
       description:
-        'articleId (128 bits of SHA-256 of the canonical URL), canonical URL, sourceId, title, summary, the publisher’s time, firstSeenAt, observedAt (the fetch time of the copy stored), contentHash, rev (plus 1 on every write by anyone), storyId (set once), dupOf, category, region, language, status (live or retracted), a takedown flag, purgePending and expiresAt, 30 days after firstSeenAt. About 1 KB.',
+        'articleId (128 bits of SHA-256 of the canonical URL), canonical URL, sourceId, domain (the publisher domain of the source that stored it), title, summary, the publisher’s time, firstSeenAt, observedAt (the fetch time of the copy stored), contentHash, rev (plus 1 on every write by anyone), storyId (set once), dupOf, category, region, language, status (live or retracted), a takedown flag, purgePending and expiresAt, 30 days after firstSeenAt. About 1 KB.',
     },
     {
       name: 'Story',
@@ -90,7 +90,7 @@ export const newsAggregator: Design = {
       method: 'GET',
       path: '/me/profile',
       description:
-        'The reader’s profile, never cached at the CDN. The app keeps it and reads it again at most once an hour.',
+        'The reader’s profile, never cached at the CDN. The app keeps it, opens on the stored copy and reads it again at most once an hour, at a random moment of the hour rather than on opening, so a rush of arrivals does not become a rush of profile reads; a change made on another device can take an hour or more to appear.',
     },
     {
       method: 'PUT',
@@ -114,13 +114,13 @@ export const newsAggregator: Design = {
       method: 'POST',
       path: '/ingest/{sourceId}/retractions',
       description:
-        'Body: url. The publisher retracts one of its articles; the article turns retracted with a conditional write. Repeating it answers 204 again; a retraction for an article not yet stored answers 404, so the publisher sends it again.',
+        'Body: url. The publisher retracts one of its articles; the article turns retracted with a write conditional on its being live and belonging to the caller’s domain. Repeating it answers 204 again; an article of another publisher answers 403; a retraction for an article not yet stored answers 404, so the publisher sends it again.',
     },
     {
       method: 'internal',
       path: 'POST /admin/takedowns',
       description:
-        'Body: articleId, reason. Called only by the trust and safety role, with IAM authorization. Sets the article retracted with the takedown flag, conditional on the flag not being set yet, which also adds a CDN invalidation; a repeat answers 200.',
+        'Body: articleId, reason. Called only by the trust and safety role, with IAM authorization. Sets the article retracted with the takedown flag, conditional on the article existing and the flag not being set yet, which also adds a CDN invalidation; a repeat answers 200 and an unknown articleId answers 404.',
     },
   ],
   dataFlow: [
@@ -239,7 +239,7 @@ export const newsAggregator: Design = {
       {
         title: 'Poll each feed at its own pace',
         narration:
-          'Each of the 50,000 feeds has an interval of 1, 5, 30 or 120 minutes, the smallest step at or above half the average gap between its last 10 new items: a wire service that publishes every couple of minutes is polled about every minute, a weekly blog every 2 hours. A feed’s result lands after its slot, so one whose slot falls at or after second 30 is recorded after the next pass has run and waits one more minute: a 1-minute feed is polled every 1 to 2 minutes. That comes to 2,000 + 10,000 + 18,000 + 20,000 feeds and about 80 polls a second. Every minute, at second 30, the scheduler plans the next minute. It reads the feeds due by that minute’s end from a due index, gives each publisher domain at most its budget of slots, spread evenly over the minute and never earlier than a feed’s due time, and claims each feed with a conditional write that moves its due time 5 minutes ahead and adds 1 to its claim number. A feed whose attempts already reached 3 is parked instead: due 6 hours later, with attempts reset to 0. It queues each job with a delay equal to its slot minus the send time, so a publisher sees an even rate.',
+          'Each of the 50,000 feeds has an interval of 1, 5, 30 or 120 minutes, the smallest step at or above half the average gap between its last 10 new items, and 120 minutes when half the gap is longer than that: a wire service that publishes every couple of minutes is polled about every minute, a weekly blog every 2 hours. A feed’s result lands after its slot, so one whose slot falls at or after second 30 is recorded after the next pass has run and waits one more minute: a 1-minute feed is polled every 1 to 2 minutes. That comes to 2,000 + 10,000 + 18,000 + 20,000 feeds and about 80 polls a second. Every minute, at second 30, the scheduler plans the next minute. It reads the feeds due by that minute’s end from a due index, gives each publisher domain at most its budget of slots, spread evenly over the minute and never earlier than a feed’s due time, and claims each feed with a conditional write that moves its due time 5 minutes ahead and adds 1 to its claim number. A feed whose attempts already reached 3 is parked instead: due 6 hours later, with attempts reset to 0. It queues each job with a delay equal to its slot minus the send time, so a publisher sees an even rate.',
         tradeoff:
           'Polling every feed every minute is simple and costs 830 polls a second, ten times as many, most of them answered "nothing new", and publishers notice. Adaptive intervals cost a little bookkeeping, and a quiet feed that suddenly gets busy is caught one interval late. The claim is both the lock and the retry timer: only one write can move a given due time, and a job that is lost lets the feed come due again 5 minutes later.',
         nodes: ['scheduler', 'fetchers'],
@@ -278,7 +278,7 @@ export const newsAggregator: Design = {
       {
         title: 'Take push where publishers offer it',
         narration:
-          '5,000 feeds push: large publishers through a partner API that signs each request, others through a WebSub hub that delivers the updated feed. The push receiver checks the signature and stores the items with the same conditional writes as a poll, and answers 2xx only after all of them are stored, so a sender that sees an error sends again. A push feed is still polled every 2 hours as a safety net, which also renews its WebSub lease when it ends within a day. If that poll stores an item push never delivered, the feed goes back to adaptive polling for 24 hours.',
+          '5,000 feeds push: large publishers through a partner API that signs each request, others through a WebSub hub that delivers the updated feed. The push receiver checks the signature and stores the items with the same conditional writes as a poll, and answers 2xx only after all of them are stored, so a sender that sees an error sends again. A push feed is still polled every 2 hours as a safety net, which also renews its WebSub lease when it ends within a day. If that poll stores an item more than 5 minutes old that push never delivered, the feed goes back to adaptive polling for 24 hours; a younger one may just be ahead of its push.',
         tradeoff:
           'Push brings articles within seconds and saves polls, and only some publishers offer it, and a hub can drop deliveries or a lease can lapse. The safety poll costs 12 requests a day per feed and bounds a lost push to about 2 hours. About 30% of new articles arrive this way.',
         nodes: ['publishers', 'push', 'store'],
@@ -322,7 +322,7 @@ export const newsAggregator: Design = {
         narration:
           'The articles table’s stream carries every change to a relay, which queues it for the processor. For a new article the processor computes a 64-bit SimHash over the shingles of its normalized title and summary and stores the four 16-bit bands in the article index. One query finds articles of the last 48 hours in the same language that share any band; a candidate within 3 bits of Hamming distance is a near duplicate, and by the pigeonhole rule every such pair shares at least one band. A wire story carried by fifty outlets with a changed headline becomes one original and forty-nine copies marked dupOf, which join the original’s story and count as syndication, not as independent coverage.',
         tradeoff:
-          'Comparing every new article with every recent one is exact and far too slow at 2 million a day. Bands make the lookup one indexed query, and the cost is a threshold to tune: too loose folds different articles, too strict lets copies through. Working from title and summary instead of fetching each page halves the requests to publishers, and gives the fingerprint less text.',
+          'Comparing every new article with every recent one is exact and far too slow at 2 million a day. Bands make the lookup one indexed query, and the cost is a threshold to tune: too loose folds different articles, too strict lets copies through. Working from title and summary instead of fetching each page saves a request per article, about 23 a second on top of 80 polls, and a second path to keep polite; it gives the fingerprint less text.',
         nodes: ['store', 'processor', 'index'],
         travel: [
           ['store', 'processor'],
@@ -341,7 +341,7 @@ export const newsAggregator: Design = {
       {
         title: 'Assign each article to a story',
         narration:
-          'An article that is not a copy runs a similarity query on its title and summary against the articles of the last 48 hours in its language. The processor groups the top 20 hits by story; it joins the best story if that story’s best three hits pass a threshold, and otherwise starts a story whose id is its own articleId, so a retry starts the same story. One transaction sets the article’s storyId, only if it has none, and creates the story if it is new. Then the processor indexes the article at its rev and deletes the message. In this first version the same transaction also updated the story item: its article count, its outlets and its lead, conditional on the story’s version.',
+          'The same request that looks for copies carries a similarity query on the article’s title and summary against the articles of the last 48 hours in its language; its hits are used only when no copy is found. The processor groups the top 20 hits by story; it joins the best story if that story’s best three hits pass a threshold, and otherwise starts a story whose id is its own articleId, so a retry starts the same story. One transaction sets the article’s storyId, only if it has none, and creates the story if it is new. Then the processor indexes the article at its rev and deletes the message. In this first version the same transaction also updated the story item: its article count, its outlets and its lead, conditional on the story’s version.',
         tradeoff:
           'Reclustering everything every hour gives cleaner groups and makes a new story wait up to an hour. Incremental assignment is fast and can split one event in two when its first articles arrive together, before either is searchable; when an article’s hits name two stories that both pass, it joins the older one and the younger is merged into it. Keeping counters on the story item looked cheap, and the breaking news stage shows it is not.',
         nodes: ['store', 'processor', 'index'],
@@ -363,7 +363,7 @@ export const newsAggregator: Design = {
         narration:
           'At second 0 of every minute the page builder ranks stories for 20 categories in 25 regions. Each story’s score is a log of its importance (distinct original outlets weighted by quality tier, plus a quarter for each outlet that only syndicated) times a decay with a 4-hour half-life on the time of its latest original article, times a boost for outlets in the page’s region. The builder takes the top 100 for each page from the story index, then reads every article it is about to list from the articles table with strongly consistent reads, drops any that is retracted, takes titles from the table, and writes each page as one file to S3.',
         tradeoff:
-          'Ranking at request time always shows the latest state, and repeats the same work millions of times a minute. Precomputing costs up to a minute and a half of delay and 500 files of storage, and turns every read into a cache hit. Reading the listed articles from the table on every build costs about 500 read units a second, and it is what lets a retraction or a correction reach every page at the next build without depending on the index being current.',
+          'Ranking at request time always shows the latest state, and repeats the same work millions of times a minute. Precomputing costs up to a minute and a half of delay and 500 files of storage, and turns every read into a cache hit. Reading the listed articles from the table on every build costs about 500 read units a second averaged over the minute, and it is what lets a retraction or a correction reach every page at the next build without depending on the index being current.',
         nodes: ['index', 'store', 'builder', 'pages'],
         travel: [
           ['index', 'builder', 'rank'],
@@ -383,9 +383,9 @@ export const newsAggregator: Design = {
       {
         title: 'Serve readers from the CDN',
         narration:
-          'A page file is the same for every reader of a region, so the CDN caches it: s-maxage=30 at each of its three layers (the edge, the regional cache and Origin Shield in the bucket’s Region) and max-age=10 in the app, so a reader’s copy is at most about 3 × 30 + 10 = 100 seconds behind the file. Misses on page files reach S3 through Origin Shield, about 17 a second. Story pages are cached the same way and miss to the Read API, which reads the story’s articles from the table, about 700 a second; it also serves the reader’s profile. The app builds the home page itself from its region’s top page and the pages of the categories the reader follows, boosting followed sources and dropping hidden ones.',
+          'A page file is the same for every reader of a region, so the CDN caches it: s-maxage=30 at each of up to three layers (the edge, the regional cache and Origin Shield in the bucket’s Region) and max-age=10 in the app, so a reader’s copy is at most about 3 × 30 + 10 = 100 seconds behind the file, less when a request passes fewer layers. Misses on page files reach S3 through Origin Shield, about 17 a second. Story pages are cached the same way and miss to the Read API, which reads the story’s articles from the table, about 700 a second; it also serves the reader’s profile, which is not cached, about 1,400 reads a second at peak. The app builds the home page itself from its region’s top page and the pages of the categories the reader follows, boosting followed sources and dropping hidden ones.',
         tradeoff:
-          'Building the home page on the server would send every home view to the origin, about 40% of all requests. Merging on the device keeps the origin load tied to the number of distinct files rather than the number of readers, and the cost is that personalization is a filter and a boost, not a ranking per reader. A 30-second lifetime per layer trades up to 100 seconds of staleness for a CDN that absorbs almost everything.',
+          'Building the home page on the server would send every home view to the origin, about 40% of all requests. Merging on the device keeps the cache fills at the origin tied to the number of distinct files rather than the number of readers, leaves the hourly profile read as the only request that grows with them, and the cost is that personalization is a filter and a boost, not a ranking per reader. A 30-second lifetime per layer trades up to 100 seconds of staleness for a CDN that absorbs almost everything.',
         nodes: ['readers', 'cdn', 'pages', 'api', 'store'],
         travel: [
           ['readers', 'cdn'],
@@ -399,14 +399,17 @@ export const newsAggregator: Design = {
           requestsPerSecond: '50K',
           p95Latency: '40 ms',
           errorRate: '0.01%',
-          custom: [{ label: 'Origin requests', value: '~700/s' }],
+          custom: [
+            { label: 'Cache fills at origin', value: '~700/s' },
+            { label: 'Read API', value: '2,100/s' },
+          ],
         },
         load: { cdn: 7, pages: 1, api: 14, store: 36 },
       },
       {
         title: 'Breaking news swamps the first version',
         narration:
-          'A big event breaks. Reader traffic jumps tenfold to 500,000 requests a second, and the CDN absorbs it: the files are the same 500, so origin requests hardly move. Ingestion does not cope. New articles reach 200 a second, half of them joining one story, and in the first version each join updated that story item with a write conditional on its version. With dozens of processors writing one item, most writes fail the condition and retry; each article takes many rounds, the processors hit their cap of 45, the queue grows, and new coverage reaches the story 9 minutes late.',
+          'A big event breaks. Reader traffic jumps tenfold to 500,000 requests a second, and the CDN absorbs it: the files are the same 500, so the cache fills at the origin hardly move, about 700 a second; only the uncached profile reads grow with readers, from about 1,400 to 8,300 a second, which the Read API is sized for. Ingestion does not cope. New articles reach 200 a second, half of them joining one story, and in the first version each join updated that story item with a write conditional on its version. With dozens of processors writing one item, most writes fail the condition and retry; each article takes many rounds, the processors hit their cap of 45, the queue grows, and new coverage reaches the story 9 minutes late.',
         tradeoff:
           'A counter on the story item is the obvious place for a story’s numbers, and it makes one item the meeting point of every article about the biggest event of the day. Retrying harder only adds load on that item. The fix is to stop writing it on every join.',
         nodes: ['readers', 'cdn', 'store', 'processor', 'index'],
@@ -436,7 +439,7 @@ export const newsAggregator: Design = {
       {
         title: 'One owner for a story’s numbers',
         narration:
-          'Now a join writes only the article: its storyId, once. The page builder is the single owner of a story’s numbers. At each build it finds the stories whose articles were indexed since its last build, with 2 minutes of overlap, recomputes their importance, times, regions and outlets from the article index in one aggregation, merges them with the outlet set and first time already on the story document, and on the documents of stories it absorbed, which it marks merged so page queries exclude them and deletes at the following build once the upsert is acknowledged, so a story older than the 3-day index keeps them, and writes them to the story index. However many articles join a story in a minute, its numbers are written once in that minute. The breaking story is clustered within seconds, ranked at the next build and on every reader’s page within about 4.5 minutes of its first article being stored.',
+          'Now a join writes only the article: its storyId, once. The page builder is the single owner of a story’s numbers. At each build it finds the stories whose articles were indexed since its last build, with 2 minutes of overlap, and recomputes their importance, times, regions and outlets from the article index in one aggregation. It unions the result with the outlet set and first time already on the story document and on the documents of the stories it absorbed, which is why a story older than the 3-day article index keeps its outlets, and writes the story to the story index. An absorbed story’s document is marked merged, so page queries exclude it, and is deleted at the following build, once the upsert is acknowledged. However many articles join a story in a minute, its numbers are written once in that minute. The breaking story is clustered within seconds, ranked at the next build and leading every reader’s top page within about 4.5 minutes of its first article being stored.',
         tradeoff:
           'Recomputing from the index costs an aggregation per build over the touched stories and makes a story’s numbers up to a minute old, which the pages are anyway. In exchange no item takes a write per article, and the processors stay at about 36 of their 45 during the surge. A breaking story can still reach a page only at the next build.',
         nodes: ['readers', 'cdn', 'processor', 'index', 'builder', 'pages'],
@@ -464,7 +467,7 @@ export const newsAggregator: Design = {
       {
         title: 'Corrections, retractions and takedowns',
         narration:
-          'A publisher that changes a headline changes its feed, and the next poll updates the article as a correction. A publisher that retracts sends the retraction to the push receiver, and trust and safety takes an article down through an internal route; both set the article retracted with a conditional write. Nothing else has to run: the next build reads every listed article from the table and leaves the retracted one out, so it is gone from every page file within about 90 seconds and from every reader within about 3 minutes. A takedown also leaves a purge mark, and once that build has written its files it invalidates /pages/* and the story’s path at the CDN.',
+          'A publisher that changes a headline changes its feed, and the next poll updates the article as a correction. A publisher that retracts sends the retraction to the push receiver, which accepts it only for an article of the caller’s own domain, and trust and safety takes an article down through an internal route; both set the article retracted with a conditional write. Nothing else has to run: the next build reads every listed article from the table and leaves the retracted one out, so it is gone from every page file within about 90 seconds and from every reader within about 3 minutes. A takedown also leaves a purge mark, and once that build has written its files it invalidates /pages/* and the story’s path at the CDN.',
         tradeoff:
           'Invalidating the CDN on every change would bill and wait on 500 paths a minute; the short lifetime is the bound, and an invalidation only speeds up the rare legal takedown, at two paths each. Checking the table on every build costs reads and keeps the bound independent of the stream, the processor and the index.',
         nodes: ['store', 'builder', 'pages', 'cdn', 'readers'],
@@ -481,7 +484,7 @@ export const newsAggregator: Design = {
           p95Latency: '40 ms',
           errorRate: '0.01%',
           custom: [
-            { label: 'Off every page', value: '≤ 3 min' },
+            { label: 'Off every page', value: 'about 3 min' },
             { label: 'Takedown paths', value: '2' },
           ],
         },
@@ -523,7 +526,7 @@ export const newsAggregator: Design = {
           from: 'scheduler',
           to: 'queue',
           label: 'SendMessageBatch at 11:59:31: {s17, claim 8} DelaySeconds 41, notAfter 12:00:22',
-          note: 'The delay is the slot minus the send time, inside SQS’s 15-minute limit. The batch call reports each entry, and failed entries are sent again.',
+          note: 'The delay is the slot minus the send time, inside SQS’s 15-minute limit. DelaySeconds is whole seconds, so a slot is rounded down to its second: w1’s slot at 12:00:01.5 is sent for 12:00:01, and a domain using its full 300 a minute gets 5 jobs in each second. The batch call reports each entry, and failed entries are sent again.',
         },
         {
           from: 'queue',
@@ -541,7 +544,7 @@ export const newsAggregator: Design = {
           from: 'pub',
           to: 'fetcher',
           label: '200, ETag "e42", 20 items',
-          note: 'Each link is canonicalized by the source’s rule and hashed into an articleId; items whose publisher time is more than 2 days old are ignored.',
+          note: 'Each link is canonicalized by the source’s rule and hashed into an articleId; items whose publisher time is more than 2 days old, or whose canonical host is not under the source’s domain, are ignored.',
           style: 'reply',
         },
         {
@@ -599,7 +602,7 @@ export const newsAggregator: Design = {
           to: 'articles',
           label:
             'PutItem a92 {rev 1, firstSeenAt 12:00:40, observedAt 12:00:39} IF attribute_not_exists(articleId)',
-          note: 'The same shared code as the fetcher: canonical URL, articleId, a batch read and a conditional put. ArticlesStored + 1. observedAt is the signed X-Timestamp, so a pushed correction is applied only if it is newer, and a delayed retry of an older push cannot undo it, unless the partner signs that retry again with a fresh timestamp.',
+          note: 'The same shared code as the fetcher: canonical URL, articleId, a batch read and a conditional put. That code skips an item whose canonical host is not under the source’s domain, so s204 cannot create or correct another publisher’s article, and it stores the domain on the article. ArticlesStored + 1. observedAt is the signed X-Timestamp, so a pushed correction is applied only if it is newer, and a delayed retry of an older push cannot undo it, unless the partner signs that retry again with a fresh timestamp.',
         },
         {
           from: 'receiver',
@@ -612,7 +615,7 @@ export const newsAggregator: Design = {
           from: 'partner',
           to: 'gw',
           label: 'the same POST again, after the partner’s client timed out',
-          note: 'The put fails its condition, a92 is already there with the same content hash, and the answer is 204 again. Every 2 hours the safety poll of s204 reads its feed; if it stored an item push never delivered, s204 would be polled adaptively for 24 hours.',
+          note: 'The put fails its condition, a92 is already there with the same content hash, and the answer is 204 again. Every 2 hours the safety poll of s204 reads its feed; if it stored an item more than 5 minutes old that push never delivered, s204 would be polled adaptively for 24 hours.',
         },
       ],
     },
@@ -692,7 +695,7 @@ export const newsAggregator: Design = {
       title: 'The page builder recomputes touched stories and rewrites the 500 pages',
       kind: 'scheduled',
       summary:
-        'At 12:03:00 the builder recomputes the 3,900 stories touched since its last build, including a91, ranks every page, checks each listed article in the table and writes 500 files to S3.',
+        'At 12:03:00 the builder recomputes the 2,500 stories touched since its last build, including a91, ranks every page, checks each listed article in the table and writes 500 files to S3.',
       runsOn:
         'Page builder on ECS Fargate → Amazon OpenSearch Service → Amazon DynamoDB → Amazon S3 → Amazon CloudWatch',
       participants: [
@@ -740,13 +743,13 @@ export const newsAggregator: Design = {
           to: 's3',
           label:
             'PutObject pages/eu/world.json … 500 files, Cache-Control max-age=10, s-maxage=30, stale-if-error=0',
-          note: 'Each file is replaced whole, and S3 serves the new one to the next read. The build ends at 12:03:24.',
+          note: 'Each file is replaced whole, and S3 serves the new one to the next read. The build ends at 12:03:30.',
         },
         {
           from: 'builder',
           to: 'cw',
           label: 'FreshPagesBuilt + 500',
-          note: 'Counted only for pages built from fresh index answers. Pages rebuilt from their previous version during an index outage are written but not counted.',
+          note: 'Counted only for pages built from fresh index answers. Pages rebuilt from their previous version during an index outage are written but not counted. BuildDuration, 30 seconds here, is published with it.',
           style: 'async',
         },
         {
@@ -783,7 +786,7 @@ export const newsAggregator: Design = {
           from: 'edge',
           to: 's3',
           label:
-            'GetObject pages/eu/science.json through Origin Shield, signed by Origin Access Control',
+            'GET /pages/eu/science.json to Origin Shield, which reads S3 only on its own miss, signed by Origin Access Control',
           note: 'The science page had expired at this edge and in the regional cache; Origin Shield had it from 12 seconds ago and answered without S3. Only CloudFront can read the bucket.',
         },
         {
@@ -841,7 +844,7 @@ export const newsAggregator: Design = {
           from: 'fetcher',
           to: 'pub',
           label: 'GET s17 at 14:02:40: 200 with the flash',
-          note: 's17 has a 1-minute interval; its slot this minute was second 40, after the next pass at 14:02:30, so its next poll is about 2 minutes later. Stored as a120 at 14:02:40, 35 seconds after the publisher’s time.',
+          note: 's17 has a 1-minute interval; its slot this minute was second 40, after the next pass at 14:02:30, so it is planned at 14:03:30 for the minute that starts at 14:04:00, and its next poll is at least 80 seconds later. Stored as a120 at 14:02:40, 35 seconds after the publisher’s time.',
         },
         {
           from: 'proc',
@@ -866,7 +869,7 @@ export const newsAggregator: Design = {
           from: 'builder',
           to: 'tables',
           label: 'build at 14:05:00: a120 has 62 original outlets and 140 copies',
-          note: 'Importance above 100 with a decay near 1 puts it first on the top page of all 25 regions. Its numbers were computed once in this build, from the index.',
+          note: 'With 20 of the originals in tier A, 22 in tier B and 20 in tier C, importance is 40 + 22 + 10 + 35 = 107, and a decay near 1 puts it first on the top page of all 25 regions. Its numbers were computed once in this build, from the index.',
         },
         {
           from: 'builder',
@@ -879,7 +882,7 @@ export const newsAggregator: Design = {
           from: 'edge',
           to: 'edge',
           label: 'readers jump to 500,000 requests a second',
-          note: 'Two thirds of the raised quota of 750,000. Origin requests stay near 700 a second, because the files and story pages are the same few thousand objects.',
+          note: 'Two thirds of the raised quota of 750,000. Cache fills stay near 700 a second, because the files and story pages are the same 20,500 objects; profile reads, which are not cached, rise to about 8,300 a second.',
         },
       ],
     },
@@ -924,13 +927,14 @@ export const newsAggregator: Design = {
           from: 'pubs',
           to: 'receiver',
           label: 'POST /ingest/s204/retractions {url of a92}',
-          note: 'Signed like a push. Publishers that do not push can get credentials for this route alone.',
+          note: 'Signed like a push, so the receiver knows the caller is source s204 and reads its domain. Publishers that do not push can get credentials for this route alone.',
         },
         {
           from: 'receiver',
           to: 'tables',
-          label: 'UpdateItem a92 SET status = retracted, rev = rev + 1 IF status = live: rev 3',
-          note: 'a92 was rev 1 when pushed and rev 2 when clustered. A repeat fails the condition and answers 204 again; had a92 not been stored yet, the answer would be 404, and the partner would send the retraction again.',
+          label:
+            'UpdateItem a92 SET status = retracted, rev = rev + 1 IF status = live AND domain = p3’s domain: rev 3',
+          note: 'a92 was rev 1 when pushed and rev 2 when clustered. The caller’s domain is the one on the source that signed the request, so a retraction for another publisher’s article fails the condition, answers 403 and changes nothing. A repeat fails it too and answers 204 again; had a92 not been stored yet, the answer would be 404, and the partner would send the retraction again.',
         },
         {
           from: 'builder',
@@ -1023,8 +1027,8 @@ export const newsAggregator: Design = {
           from: 'fn',
           to: 'tables',
           label:
-            'UpdateItem a97 SET status = retracted, takedown = true, purgePending = 16:20:05, rev = rev + 1 IF attribute_not_exists(takedown)',
-          note: 'It works even if the publisher had already retracted a97. A repeat fails the condition and answers 200.',
+            'UpdateItem a97 SET status = retracted, takedown = true, purgePending = 16:20:05, rev = rev + 1 IF attribute_exists(articleId) AND attribute_not_exists(takedown)',
+          note: 'It works even if the publisher had already retracted a97. A failed condition returns the stored item: a repeat, which has the flag, answers 200, and an id with no item answers 404, so a mistyped id never creates an article.',
         },
         {
           from: 'builder',
@@ -1082,7 +1086,7 @@ export const newsAggregator: Design = {
         },
       ],
       choice:
-        'Adaptive intervals of 1, 5, 30 or 120 minutes, the smallest at or above half the average gap between a feed’s last 10 new items, with If-None-Match and If-Modified-Since on every poll: 2,000 × 60 + 10,000 × 12 + 18,000 × 2 + 20,000 × 0.5 = 286,000 polls an hour, about 80 a second. Push where publishers offer it, with a 2-hour safety poll behind each push feed.',
+        'Adaptive intervals of 1, 5, 30 or 120 minutes, the smallest at or above half the average gap between a feed’s last 10 new items and 120 minutes when half the gap is longer, with If-None-Match and If-Modified-Since on every poll: 2,000 × 60 + 10,000 × 12 + 18,000 × 2 + 20,000 × 0.5 = 286,000 polls an hour, about 80 a second. Push where publishers offer it, with a 2-hour safety poll behind each push feed.',
     },
     {
       question: 'How is each publisher’s budget enforced, and what happens when one fails?',
@@ -1126,7 +1130,7 @@ export const newsAggregator: Design = {
         },
       ],
       choice:
-        'Push plus a 2-hour safety poll. The receiver stores every item with the same conditional writes as a poll and answers 2xx only after all are stored, so a sender retries anything that failed. The safety poll renews the WebSub lease when it ends within a day, and if it stores an item push never delivered, the feed is polled adaptively for 24 hours before it trusts push again. A WebSub hub must also be verified: the receiver answers its GET only for a subscription we asked for.',
+        'Push plus a 2-hour safety poll. The receiver stores every item with the same conditional writes as a poll and answers 2xx only after all are stored, so a sender retries anything that failed. The safety poll renews the WebSub lease when it ends within a day, and if it stores an item more than 5 minutes old that push never delivered, the feed is polled adaptively for 24 hours before it trusts push again; the 5 minutes keep a poll that lands just ahead of a push from counting as a miss. A WebSub hub must also be verified: the receiver answers its GET only for a subscription we asked for.',
     },
     {
       question: 'What makes two links the same article?',
@@ -1148,7 +1152,7 @@ export const newsAggregator: Design = {
         },
       ],
       choice:
-        'Rules, then a hash: lowercase scheme and host, default port and fragment removed, known tracking parameters (utm_*, click ids, ref) removed, the rest sorted, and the publisher’s redirect wrapper unwrapped by the source’s rule; push partners send their canonical URL. articleId is 128 bits of SHA-256 of the result. Stored with a write conditional on the item not existing, the id is what makes every repeat harmless: a second poll, a push of an item already polled, a retry or a duplicated job all land on the same item.',
+        'Rules, then a hash: lowercase scheme and host, default port and fragment removed, known tracking parameters (utm_*, click ids, ref) removed, the rest sorted, and the publisher’s redirect wrapper unwrapped by the source’s rule; push partners send their canonical URL. An item whose canonical host is not under its source’s domain is skipped, so a source writes only its own publisher’s articles. articleId is 128 bits of SHA-256 of the result. Stored with a write conditional on the item not existing, the id is what makes every repeat harmless: a second poll, a push of an item already polled, a retry or a duplicated job all land on the same item.',
     },
     {
       question: 'How do we turn many copies into one story?',
@@ -1276,11 +1280,11 @@ export const newsAggregator: Design = {
         {
           name: 'A short lifetime per layer, invalidation only for takedowns',
           pros: 'A fixed, explainable bound on staleness with nothing to call, and invalidations only where a delay matters legally.',
-          cons: 'Up to 100 seconds of staleness for every reader, and three layers each keep their own copy.',
+          cons: 'Up to 100 seconds of staleness for every reader, and up to three layers each keep their own copy.',
         },
       ],
       choice:
-        'Cache-Control max-age=10, s-maxage=30, stale-if-error=0 on every page file and story page, with a cache policy whose maximum TTL is 30 seconds. Each of the three CloudFront layers (the edge, the regional cache and Origin Shield) may hold a copy 30 seconds, and a layer can fill from a copy the one behind it already held, so a copy is at most about 3 × 30 = 90 seconds behind the file, plus 10 in the app. stale-if-error=0 keeps an expired copy from being served while the origin fails, which costs errors during an S3 outage and keeps the bound true. The 30-second lifetime still lets CloudFront collapse simultaneous misses.',
+        'Cache-Control max-age=10, s-maxage=30, stale-if-error=0 on every page file and story page, with a cache policy whose maximum TTL is 30 seconds. A request passes up to three CloudFront layers (the edge, the regional cache and Origin Shield). Each may hold a copy 30 seconds, and a layer can fill from a copy the one behind it already held, so a copy is at most about 3 × 30 = 90 seconds behind the file, plus 10 in the app; a request that skips a layer only shortens that. stale-if-error=0 keeps an expired copy from being served while the origin fails, which costs errors during an S3 outage and keeps the bound true. The 30-second lifetime still lets CloudFront collapse simultaneous misses.',
     },
     {
       question: 'How personal is the home page?',
@@ -1364,7 +1368,7 @@ export const newsAggregator: Design = {
       {
         property: 'Retractions and corrections',
         promise:
-          'While the builder runs, a retraction, takedown or correction stored before a build starts is in that build’s files, which are written within 30 seconds of its start, 35 in a surge, so within about 90 to 95 seconds of being stored; readers have it within about 3 minutes, 195 seconds at worst. The bound does not depend on the stream, the processor or the index, because every build reads the listed articles from the table with strongly consistent reads. Story pages filter retracted articles at read time, so they meet the same bound.',
+          'While the builder runs, a retraction, takedown or correction stored before a build starts is in that build’s files, which are written within 30 seconds of its start, 35 in a surge, so within about 90 to 95 seconds of being stored; readers have it within about 3 minutes, 195 seconds at worst. The bound does not depend on the stream, the processor or the index, because every build reads the listed articles from the table with strongly consistent reads. Story pages filter retracted articles at read time through the byStory index, which trails the table by its propagation, normally under a second, so a reader’s copy of a story page drops the article within about 100 seconds, inside the same bound. A publisher can retract only articles of its own domain; removing anything else takes the trust and safety role.',
       },
       {
         property: 'Profiles',
@@ -1386,12 +1390,14 @@ export const newsAggregator: Design = {
       'Fresh articles from a publisher in backoff or under a Retry-After. Its feeds wait, which is what it asked for, and Busy feeds stale counts its busy feeds as stale.',
       'That one event is always one story. Two first articles that arrive within about a second can start two stories until a later article’s hits merge them; a story that grows too broad is never split; coverage after 48 quiet hours starts a new story.',
       'Perfect folding. A fingerprint within 3 bits can fold two different texts, and a copy rewritten beyond 3 bits stays an original. Distinct outlet counts come from an approximate aggregation, so importance is approximate too.',
+      'The retraction bound when a build runs longer than 35 seconds. The bound stretches by the overrun, and a build that passes 60 seconds delays the next one; Pages stale pages when builds stay above 45 seconds.',
       'The retraction bound while the builder is down. Pages stop changing, retracted articles included, until a new task runs, about a couple of minutes; Pages stale pages. Copies already on readers’ devices are not recalled.',
       'Rankings during an index outage. The builder rewrites pages from their previous versions with the table check, so retractions and corrections still apply, but new stories and new rankings wait, and new articles are not clustered until the index is back.',
       'Pages during an outage of S3 or the Read API. stale-if-error=0 makes the CDN return the error rather than an old copy, the price of a freshness bound that holds during errors.',
       'Budgets during an overlap of two scheduler tasks, which the deployment settings prevent but a task the container service has lost contact with could cause. Each feed is still claimed once per due time; a domain could see up to twice its budget for a minute or two.',
       'Articles whose stream records expire unprocessed, after the relay is stopped for more than 24 hours. They stay stored without a story until replayed from an export of the articles table filtered on a missing storyId; Relay behind pages about a day before that.',
       'An item that drops out of a fast feed between a crashed poll and the next one. It is never stored.',
+      'A retraction that arrives before its article is stored. It answers 404, and if the publisher does not send it again, the article goes live when it is stored and stays until a later retraction or a takedown finds it.',
       'Removing a takedown faster than the cache lifetimes. The invalidation usually helps, and its completion time is not bounded.',
       'Order between pushes a partner re-signs. A retry of an older push signed again with a new timestamp counts as newer and can set an article’s text back until the partner’s next change.',
       'File order during a builder deploy. Two builders run for about a minute, and an older build that finishes after a newer one can write a file up to a minute older, so the freshness and retraction bounds stretch by about a minute while a deploy runs.',
@@ -1446,7 +1452,7 @@ export const newsAggregator: Design = {
       scenario: 'A WebSub hub stops delivering, or a feed’s lease lapses.',
       impact: 'Articles from that feed stop arriving by push and wait for the 2-hour safety poll.',
       detection:
-        'The safety poll stores an item push never delivered and counts PushMissed for the feed.',
+        'The safety poll stores an item more than 5 minutes old that push never delivered and counts PushMissed for the feed.',
       recovery:
         'The feed is polled adaptively for 24 hours; the safety poll renews its lease. If pushes keep failing, an operator moves the feed to poll mode.',
     },
@@ -1488,7 +1494,7 @@ export const newsAggregator: Design = {
       scenario:
         'Big news breaks: 200 new articles a second for a quarter of an hour, 500,000 reader requests a second.',
       impact:
-        'Readers are served by the CDN, at two thirds of its raised quota, with origin requests near 700 a second as usual. Processors run at about 36 of 45 and the index at about 44%; joins write only their own articles.',
+        'Readers are served by the CDN, at two thirds of its raised quota, with cache fills near 700 a second as usual and the Read API at about 9,000 a second, 60% of its 15 tasks. Processors run at about 36 of 45 and the index at about 44%; joins write only their own articles.',
       detection:
         'Nothing pages. CloudFront Requests and the processor’s concurrency rise on the dashboards.',
       recovery:
@@ -1518,7 +1524,7 @@ export const newsAggregator: Design = {
       '2 million new articles a day, peak 3 times the average, and 200 a second for a quarter of an hour in breaking news. 30% are pushed, 25% are near duplicates, 30% start a new story. 10% are corrected once.',
       'An article item is about 1 KB; a story page lists the newest 100 articles at about 600 bytes each.',
       'Planning figures, to confirm with a load test: 0.4 seconds per poll on average, 150 ms for a clustering pass and 30 ms for an index pass of the processor, 300 small searches a second per index node of 4 vCPU, 1,000 requests a second per Read API task of 1 vCPU, and a build of about 30 seconds, 35 in breaking news.',
-      '100 million readers a day, 10 requests each, peak 4 times the average with 5 million online; a spike is 10 times the peak with 30 million online. About 40% of requests are for home page files and 20,000 distinct story pages are opened in any 30 seconds.',
+      '100 million readers a day, 10 requests each, peak 4 times the average with 5 million online; a spike is 10 times the peak with 30 million online. The app reads its profile at a random moment of each hour of use, not on opening, so the arrivals of a spike spread their profile reads over the hour instead of landing in its first minutes. About 40% of requests are for home page files and 20,000 distinct story pages are opened in any 30 seconds.',
       'A page file is about 60 KB, 15 KB compressed; an average answer at the CDN is about 15 KB.',
     ],
     estimates: [
@@ -1583,9 +1589,14 @@ export const newsAggregator: Design = {
         math: '3 daily indexes × 2M × 1.5 KB ≈ 9 GB, × 2 for one replica; story documents kept 7 days after their latest article and then deleted by the builder: about 600,000 new stories a day × 7 ≈ 4.2M × 1 KB ≈ 4.2 GB, × 2 = 8.4 GB.',
       },
       {
+        label: 'Articles table storage',
+        value: 'about 60 GB, plus about 36 GB on the byStory index',
+        math: '2M a day × 30 days = 60M items × 1 KB ≈ 60 GB; the byStory index projects about 600 bytes of each, ≈ 36 GB. TTL deletes an item within a few days of its expiresAt, so a little more is held.',
+      },
+      {
         label: 'Page builds',
         value: '500 files a minute, about 30,000 article reads',
-        math: '20 categories × 25 regions = 500. Listed articles: up to 5 per story × 100 stories × 500 pages, about 30,000 distinct; strongly consistent, 1 unit each ≈ 500/s. 30 s of every 60 is 50%, 35 s is 58%.',
+        math: '20 categories × 25 regions = 500. Listed articles: up to 5 per story × 100 stories × 500 pages, about 30,000 distinct; strongly consistent, 1 unit each ≈ 500/s averaged over the minute and about 1,000/s while the 30-second build runs, far under the 12,000 reads a second the table sustains. 30 s of every 60 is 50%, 35 s is 58%.',
       },
       {
         label: 'Reader requests',
@@ -1598,9 +1609,9 @@ export const newsAggregator: Design = {
         math: '500,000 × 15 KB = 7.5 GB/s ≈ 60 Gbps, 40% of the default 150 Gbps a distribution allows.',
       },
       {
-        label: 'Origin requests',
+        label: 'Cache fills at the origin',
         value: 'about 17 a second to S3 and 670 to the Read API',
-        math: 'One fill per object per 30 s through Origin Shield: 500 ÷ 30 ≈ 17; 20,000 story pages ÷ 30 ≈ 670. A spike does not change the number of distinct objects.',
+        math: 'One fill per object per 30 s through Origin Shield: 500 ÷ 30 ≈ 17; 20,000 story pages ÷ 30 ≈ 670. A spike does not change the number of distinct objects. Profile reads are not cached and are counted under the Read API.',
       },
       {
         label: 'Read API',
@@ -1630,7 +1641,7 @@ export const newsAggregator: Design = {
       },
     ],
     implications: [
-      'Readers are the load and the CDN carries it: 500,000 requests a second become about 700 at the origin, because the origin serves distinct files and story pages, not readers. A choice that keeps a request off the origin (files, device merge, 30-second lifetimes) is worth more than one that speeds up the origin.',
+      'Readers are the load and the CDN carries it: 500,000 requests a second become about 700 cache fills and 8,300 profile reads at the origin, because cached objects are filled per object, not per reader. A choice that keeps a request off the origin (files, device merge, 30-second lifetimes) is worth more than one that speeds up the origin.',
       'Ingestion is small and bursty: 80 polls and 23 articles a second on average, 200 in breaking news. Its limits are politeness and hot spots, which is why budgets are per domain and story numbers have one writer.',
       'The processor’s cap of 45 is the dial between clustering delay and index load: 36 busy in a surge, and a backlog drains at up to 250 articles a second without asking the index for more than it serves, even after a zone.',
       'The Read API runs 15 tasks where 3 would carry the peak, sized for the spike and a zone together: 90% then. Deploys start new tasks before stopping old ones, at least 100% and at most 150% of 15, and a task is ready at its health check because it loads no state.',
@@ -1735,7 +1746,7 @@ export const newsAggregator: Design = {
         service:
           'Amazon ECS on AWS Fargate, one task of 2 vCPU, minimum healthy 100%, maximum 200%',
         why: 'One owner of story numbers and page files. Two tasks during a deploy write the same files from nearly the same state, so the new one can start before the old one stops, at the cost of a file that can step back by up to a minute.',
-        watch: 'ECS RunningTaskCount. Custom: FreshPagesBuilt and build duration.',
+        watch: 'ECS RunningTaskCount. Custom: FreshPagesBuilt and BuildDuration.',
       },
       {
         part: 'Network',
@@ -1748,7 +1759,7 @@ export const newsAggregator: Design = {
         part: 'Security',
         service:
           'AWS WAF on CloudFront, the Read API’s load balancer and API Gateway; IAM roles per part; AWS Secrets Manager for each pushing source’s secret; AWS KMS; AWS CloudTrail',
-        why: 'Only fetchers and the push receiver write articles, only the processor writes story ids, only the builder writes page files and invalidates, only the takedown role takes articles down.',
+        why: 'Only fetchers and the push receiver write articles, only the processor writes story ids, only the builder writes page files and invalidates, only the takedown role takes articles down, and a source writes or retracts only articles of its own domain.',
         watch:
           'WAF BlockedRequests per rule, and CloudTrail events for secret reads and role changes.',
       },
@@ -1839,9 +1850,9 @@ export const newsAggregator: Design = {
     {
       name: 'Pages stale',
       metric:
-        'Custom: FreshPagesBuilt Sum below 250 for 3 consecutive 1-minute periods; or the missed share 1 − FILL(FreshPagesBuilt, 0) ÷ (500 × minutes) above 10% in 2 of the last 3 5-minute windows, or above 0.5% over a 6-hour period; missing data counts as breaching',
+        'Custom: FreshPagesBuilt Sum below 250 for 3 consecutive 1-minute periods; or the missed share 1 − FILL(FreshPagesBuilt, 0) ÷ (500 × minutes) above 10% in 2 of the last 3 5-minute windows, or above 0.5% over a 6-hour period; or BuildDuration Maximum above 45 s for 3 consecutive 1-minute periods; missing data counts as breaching',
       meaning:
-        'Pages are not being rebuilt: the builder is down, failing, or rewriting from previous versions because the index cannot answer; retractions wait too while it is down. The 6-hour clause is a sliding window evaluated every minute, and 0.5% of 180,000 rewrites is 900, so whole missed builds page through it first: about 2 minutes after the builder dies, 1,000 missed rewrites of the 201,600 allowed in 28 days, and about 3 minutes in when every other build is missed. The 5-minute clause pages sooner when builds run but write only part of the 500 pages fresh, about 10 to 15% each time, which would take the 6-hour clause about 12 to 18 minutes, sooner if the window already holds misses. The 1-minute clause is the backstop for a builder that publishes nothing at all: missing data is breaching, so it pages once its 5-point evaluation range holds no real point, whatever the metric math of the other clauses does with an empty range. It returns to OK once all clauses are under their thresholds.',
+        'Pages are not being rebuilt, or are rebuilt late: the builder is down, failing, slow, or rewriting from previous versions because the index cannot answer; retractions wait too while it is down. The duration clause guards the 30 to 35 seconds the retraction bound counts on, which builds that still write 500 fresh pages could exceed unseen. The 6-hour clause is a sliding window evaluated every minute, and 0.5% of 180,000 rewrites is 900, so whole missed builds page through it first: about 2 minutes after the builder dies, 1,000 missed rewrites of the 201,600 allowed in 28 days, and about 3 minutes in when every other build is missed. The 5-minute clause pages sooner when builds run but write only part of the 500 pages fresh, missing between 10 and 15% each time, which would take the 6-hour clause about 12 to 18 minutes, sooner if the window already holds misses. The 1-minute clause is the backstop for a builder that publishes nothing at all: missing data is breaching, so it pages once its 5-point evaluation range holds no real point, whatever the metric math of the other clauses does with an empty range. It returns to OK once all clauses are under their thresholds.',
     },
     {
       name: 'Busy feeds stale',
@@ -1889,13 +1900,13 @@ export const newsAggregator: Design = {
   evolution: {
     mvp: 'Adaptive polling with conditional requests and budgets per domain, the conditional claim, an article id from the canonical URL with a conditional put, the stream relay and a processor with SimHash bands and a similarity query, a builder that writes page files with the table check, and a CDN with short lifetimes. Present from day one because they are hard to add once data exists: the articleId hash, rev on every write, storyId set once, stories named after their first article, and stale-if-error=0 on every page. Left out at first: push and WebSub, story merges, takedown invalidations, the index-outage fallback in the builder, and the home page merged on the device (the first version shows region pages only).',
     atScale: [
-      'At 10x feeds, about 800 polls a second, the scheduler reads about 48,000 due feeds a minute and the fetchers need more than the 1,000 one event source mapping allows: split polls over two queues by domain hash, each with its own mapping, so a domain’s budget still has one counter.',
-      'At 10x articles, 2,000 a second in breaking news means about 4,000 searches a second: more index nodes and more shards per daily index, and processors split by language over several queues, each capped.',
+      'At 10x feeds, about 800 polls a second, the scheduler reads about 48,000 due feeds a minute and about 320 fetch workers are busy: raise the cap from 200 toward the 1,000 one event source mapping allows, and split planning over several scheduler tasks by domain hash, so each domain’s budget still has one counter. The due index goes from 4 shards to 16, because 3,200 index writes a second over 4 keys is 800 on each, close to the 1,000 a partition serves. Past 1,000 workers, split polls over two queues by domain hash, each with its own mapping.',
+      'At 10x articles, 2,000 a second in breaking news means about 4,000 searches a second: more index nodes and more shards per daily index, and processors split by language over several queues, each capped. A story taking half of them puts about 1,000 writes a second under one storyId in the byStory index, the most a partition serves, so that index’s key takes a shard suffix and the Read API queries the shards in parallel.',
       'At 10x pages, more regions and categories, a 30-second build no longer fits one task: split the builder by category, one owner per category, and keep the story numbers with one owner per story by hashing story ids across them.',
-      'At 100x readers, the CDN quota is the change; the origin barely moves. Ingesting close to publishers in more than one Region becomes worth it before readers need a second Region.',
+      'At 100x readers, the CDN quota changes first, and profile reads grow with readers, about 140,000 a second: the Read API and the profiles table scale out, or the app reads the profile less often. Cache fills barely move. Ingesting close to publishers in more than one Region becomes worth it before readers need a second Region.',
     ],
     firstBottleneck:
-      'The article index during breaking news: a surge of 200 articles a second already takes 44% of what three nodes serve, and 67% after a zone, so a story twice as busy as planned saturates it and clustering slows. After that, the builder’s 30-second build against its 60-second cycle.',
+      'The clustering path during breaking news. 200 articles a second already takes 36 of the 45 processors and 44% of what three index nodes serve, 67% after a zone. A story twice as busy exceeds the 250 a second the cap drains, so the queue grows by 150 a second and clustering falls minutes behind; raising the cap needs more index nodes first, because 800 searches a second is 89% of 900 and more than the 600 left after a zone. After that, the builder’s 30-second build against its 60-second cycle.',
     avoided: [
       'Fetching every article page. More text for fingerprints and the publisher’s canonical link, at the price of a second request per article and a second path to keep polite. Worth it if summaries become too short to cluster.',
       'Embeddings for copies and stories. A model to host and call per article; worth it when paraphrases must cluster.',
@@ -1904,6 +1915,7 @@ export const newsAggregator: Design = {
       'Invalidating the CDN on every build. The 30-second lifetimes are the bound; invalidations are for takedowns only.',
       'A shared rate limiter on the fetch path. Slots at the scheduler need no component that can stop every poll; worth it with several schedulers.',
       'Splitting stories that grew too broad. Rare, and a split would need to move articles; worth it if editors report it often.',
+      'A conditional write on page files. Each builder would read a file’s buildSeq and ETag, skip the write when the stored buildSeq is higher and otherwise send PutObject with If-Match on that ETag, so an older build could not replace a newer file. It costs 500 more reads a minute; worth it if the minute of overlap in a deploy starts to matter.',
       'An outbox. The articles table’s stream makes the commit the only step.',
     ],
   },
