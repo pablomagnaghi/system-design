@@ -6,7 +6,7 @@ export const videoStreaming: Design = {
   summary:
     'Let creators upload large video files reliably, turn each one into many qualities in minutes, and let viewers anywhere start playing in a couple of seconds and keep playing smoothly as their connection changes.',
   difficulty: 'Hard',
-  minutes: 10,
+  minutes: 16,
   requirements: {
     functional: [
       'Upload videos of up to several gigabytes, resuming after a dropped connection.',
@@ -15,10 +15,11 @@ export const videoStreaming: Design = {
       'Show title, description and processing status for each video.',
     ],
     nonFunctional: [
-      'Playback starts in about two seconds and rarely stalls.',
+      'Playback starts within two seconds for 95% of plays, and rebuffering stays under 0.5% of watch time.',
       'Views outnumber uploads by thousands to one (about 4 billion plays and 2 million uploads a day); popular videos are watched millions of times.',
       'Originals are not lost once an upload completes: complete is acknowledged only after storage holds the assembled file in several zones.',
-      'A typical upload is ready to watch within minutes.',
+      '95% of videos under 10 minutes long are ready to watch within 10 minutes of complete.',
+      'A published video keeps playing through an outage of the API, the metadata database or the pipeline. Metadata may be stale: up to 30 seconds while a video is processing and a few minutes once it is ready.',
       'Only signed-in creators upload, through signed URLs that expire within an hour; every uploaded file is treated as hostile input, so decoding runs isolated; viewers can fetch only published videos.',
     ],
     outOfScope: [
@@ -33,11 +34,17 @@ export const videoStreaming: Design = {
     {
       name: 'Video',
       description:
-        'ID, owner, title, description, status (uploading, processing, ready, failed), duration and, once ready, the manifest path.',
+        'A random ID that does not grow with time, owner, title, description, status (uploading, processing, ready, failed), duration and, once ready, the manifest path. For the pipeline it also holds the storage upload id, the complete time and the part list saved at complete, the workflow start time and a timestamp per finished stage, the attempt number and the count of start tries, and a pending 1080p upgrade with its start time and its count of starts.',
     },
     {
       name: 'Upload',
-      description: 'A multipart upload session: the parts received so far and their checksums.',
+      description:
+        'A multipart upload session in storage, named by the upload id on the video: the parts received so far and their checksums, read from storage when the app resumes.',
+    },
+    {
+      name: 'Attempt',
+      description:
+        'One run of the pipeline for a video and an encoding version, numbered on the video. It writes under its own path (video id, encoding version and a random token), and at most one attempt publishes.',
     },
     {
       name: 'Rendition',
@@ -53,7 +60,7 @@ export const videoStreaming: Design = {
       method: 'POST',
       path: '/videos',
       description:
-        'Creates the video record and returns signed URLs for uploading parts. An idempotency key makes a retry return the same video.',
+        'Takes the title and the file size, creates the video record and returns signed URLs for uploading parts, as many as the size needs. An idempotency key makes a retry return the same video.',
     },
     {
       method: 'GET',
@@ -70,6 +77,18 @@ export const videoStreaming: Design = {
       method: 'GET',
       path: '/videos/{id}',
       description: 'Metadata, status and, once ready, the manifest URL for the player.',
+    },
+    {
+      method: 'PATCH',
+      path: '/videos/{id}',
+      description:
+        'Edits the title or description, for the owner only. Readers see the change within minutes, when cached entries expire. Edits are rare next to uploads and are left out of the write estimate.',
+    },
+    {
+      method: 'POST',
+      path: '/beacons',
+      description:
+        'Player telemetry in batches: plays, start time, stall time and failed segment requests. A telemetry stream receives it, not the video API; it feeds the playback SLOs and the view count behind the 1080p threshold.',
     },
   ],
   dataFlow: [
@@ -214,7 +233,7 @@ export const videoStreaming: Design = {
       {
         title: 'Split and transcode in parallel',
         narration:
-          'The job first writes a plan: the video as 4-second ranges of frames, grouped into tasks of about a minute. Transcoders pull tasks from the task queue. Each task names the original and a range; the transcoder seeks to the source keyframe before the range, decodes, and encodes the range into the four rungs of the base ladder, 240p to 720p, with a keyframe forced at every 4-second boundary so all rungs switch at the same points. Audio is encoded once per video, in its own task or in a few for a long video, and 1080p is added only once a video passes a view threshold. Transcoders run on Spot instances, which are cheap but can be reclaimed, and in an isolated network, because an uploaded file can be crafted to attack a decoder.',
+          'The job first writes a plan: the video as 4-second ranges of frames, grouped into tasks of about a minute. Transcoders pull tasks from the task queue. Each task names the original and a range, with the byte offsets the plan recorded for it; the transcoder fetches only those bytes, starting at the source keyframe before the range, decodes, and encodes the range into the four rungs of the base ladder, 240p to 720p, with a keyframe forced at every 4-second boundary so all rungs switch at the same points. Audio is encoded once per video, in its own task or in a few for a long video, and 1080p is added only once a video passes a view threshold. Transcoders run on Spot instances, which are cheap but can be reclaimed, and in an isolated network, because an uploaded file can be crafted to attack a decoder.',
         tradeoff:
           'Transcoding a long video on one machine can take longer than the video itself. Tasks spread the work across hundreds of machines so even long videos are ready in minutes, at the cost of an orchestrator that tracks every task and retries failures. Tasks of about a minute are also what make Spot safe: a task encodes in about half a minute, so a reclaimed instance usually finishes it inside the notice and at worst loses one task per worker, not an hour.',
         nodes: ['queue', 'transcode'],
@@ -348,7 +367,7 @@ export const videoStreaming: Design = {
           from: 'api',
           to: 'db',
           label: 'INSERT video v91, status uploading',
-          note: 'The video id is created here, one per idempotency key, and every later key is derived from it. A retried create returns the same video and starts the multipart upload if the record has none yet.',
+          note: 'The video id is created here, one per idempotency key, and every later key is derived from it. It is random, not a counter; v91 is short for it in this example. A retried create returns the same video and starts the multipart upload if the record has none yet.',
         },
         {
           from: 'api',
@@ -620,7 +639,7 @@ export const videoStreaming: Design = {
           from: 'enc',
           to: 'sfn',
           label: 'SendTaskSuccess with the callback token',
-          note: 'An interruption is never reported as an error. An encoder error is: after three on the same task the workflow fails, the video is marked failed, the creator is told, and the original stays for a replay after an encoder fix. A task delivered five times, interruptions included, goes to a dead-letter queue, where a small consumer calls SendTaskFailure so the workflow fails at once.',
+          note: 'An interruption is never reported as an error. An encoder error is: after three on the same task the workflow fails, the video is marked failed, the creator is told, and the original stays for a replay after an encoder fix, under a new encoding version because the old execution names cannot be used again. A task delivered five times, interruptions included, goes to a dead-letter queue, where a small consumer calls SendTaskFailure so the workflow fails at once.',
           style: 'reply',
         },
       ],
@@ -698,7 +717,7 @@ export const videoStreaming: Design = {
         },
       ],
       choice:
-        'Isolate. The decoder runs in a sandbox with no network. The worker around it fetches the input and stores the output with short-lived credentials scoped to that video’s original and that attempt’s output path. Workers sit in private subnets with no internet access, with a size and duration check first and a timeout per task. Upload URLs are signed per part, expire within an hour, and are issued only by the creator service, to signed-in creators under a per-creator limit; the role of the play service cannot sign them. The buckets are private: only CloudFront reads segments, under a path with a random token that the API reveals once the video is ready.',
+        'Isolate. The decoder runs in a sandbox with no network. The worker around it fetches the bytes its task needs, not the whole original, and stores the output with short-lived credentials scoped to that video’s original and that attempt’s output path. Workers sit in private subnets with no internet access, with a size and duration check first and a timeout per task. Upload URLs are signed per part, expire within an hour, and are issued only by the creator service, to signed-in creators under a per-creator limit; the role of the play service cannot sign them. The buckets are private: only CloudFront reads segments, under a path with a random token that the API reveals once the video is ready.',
     },
     {
       question: 'Which streaming format, and how many copies of each segment?',
@@ -721,6 +740,28 @@ export const videoStreaming: Design = {
       ],
       choice:
         'CMAF segments of 4 seconds with an HLS and a DASH manifest. One copy of every segment halves storage and doubles the useful size of every edge cache compared with two formats.',
+    },
+    {
+      question: 'How long should a segment be?',
+      options: [
+        {
+          name: '2 seconds',
+          pros: 'The player can change rung every 2 s, and the first segment arrives sooner.',
+          cons: 'Twice the objects and requests: 4M segment requests a second at peak and about 1 billion new objects a day. A keyframe every 2 s also costs bits at the same quality.',
+        },
+        {
+          name: '4 seconds',
+          pros: 'A rung change is at most 4 s away, with 2M requests a second at peak and about 500M new objects a day.',
+          cons: 'A connection that drops is felt for up to one segment before the player can step down.',
+        },
+        {
+          name: '10 seconds',
+          pros: 'The fewest objects and requests, and the best compression.',
+          cons: 'The player reacts to a bandwidth drop up to 10 s late, so it stalls more or holds a larger buffer, and a larger first segment slows the start.',
+        },
+      ],
+      choice:
+        '4 seconds. Two segments on a low rung are enough for a first frame inside the 2 s target, the player changes rung often enough to avoid most stalls, and the object count and request rate are half of what 2 s would cost. Every rung has its keyframes at the same 4-second boundaries, so a switch never needs a second download.',
     },
     {
       question: 'Build the pipeline, or use AWS Elemental MediaConvert?',
@@ -779,7 +820,7 @@ export const videoStreaming: Design = {
     ],
     doesNotGuarantee: [
       'A hard bound on time to ready. Minutes is the typical case; a burst of uploads turns into queue time, and a backlog longer than the 30-minute task timeout turns into timed-out workflows, which the sweeper starts again only once the oldest task is back under 3 minutes. Such a video is late by the shortage plus a second encode, and the shortage uses one of its three attempts.',
-      'Exactly-once processing. Tasks and notifications can repeat; conditional writes make the repeat harmless.',
+      'Exactly-once processing. Tasks and notifications can repeat; conditional writes make a repeated task harmless, and the creator’s app shows one notification per video id.',
       'The full quality ladder from the first view. 1080p is added only after a video passes the view threshold.',
       'Fresh metadata on every read. A cached entry lives 30 s while a video is processing and a few minutes once it is ready, and publish deletes it; a fill that races the delete is bounded by the same 30 s. So a video can show as processing briefly after it is ready, and an edit to a title takes minutes to appear.',
       'Stall-free playback. Adaptive bitrate lowers quality to avoid stalls, but cannot fix a connection slower than the lowest rung.',
@@ -814,7 +855,7 @@ export const videoStreaming: Design = {
       detection:
         'A worker with a notice hands its task back at once; a task lost without notice reappears when its visibility timeout of 2 minutes ends; an encoder error is reported to Step Functions. The retry rate and the age of the oldest waiting task are tracked; a task that reaches its limit fails the workflow.',
       recovery:
-        'Another transcoder takes the task. An object write is all or nothing, so a half-written segment is never visible, and segments that already exist are skipped. An interruption is not an encoder error. After three encoder errors on a task the workflow fails. A task that kills its worker never reports anything, so the queue counts deliveries, interruptions included, which is why that limit is five and not three: at the fifth the task goes to a dead-letter queue and a small consumer reports the failure to Step Functions. Either way the video is marked "failed", the creator is told, and the original is kept so the job can be replayed after an encoder fix.',
+        'Another transcoder takes the task. An object write is all or nothing, so a half-written segment is never visible, and segments that already exist are skipped. An interruption is not an encoder error. After three encoder errors on a task the workflow fails. A task that kills its worker never reports anything, so the queue counts deliveries, interruptions included, which is why that limit is five and not three: at the fifth the task goes to a dead-letter queue and a small consumer reports the failure to Step Functions. Either way the video is marked "failed", the creator is told, and the original is kept so the job can be replayed under a new encoding version after an encoder fix.',
     },
     {
       scenario:
@@ -824,7 +865,7 @@ export const videoStreaming: Design = {
       detection:
         'The publish task times out and is retried. Time from complete to ready, at P95, has an alarm at 7 minutes, and the sweeper catches a workflow that died with all its segments written.',
       recovery:
-        'The retried task finds the segments and manifests in place, then flips the status with a write that only applies if the status is still "processing". A second flip changes nothing. If the whole workflow died, the next attempt encodes again under a new path, and the old path is deleted only once the video is ready on another path, or failed. The creator notification may be sent twice and is deduplicated by video id.',
+        'The retried task finds the segments and manifests in place, then flips the status with a write that only applies if the status is still "processing". A second flip changes nothing. If the whole workflow died, the next attempt encodes again under a new path, and the old path is deleted only once the video is ready on another path, or failed. The creator notification may be sent twice, and the creator’s app shows one per video id.',
     },
     {
       scenario: 'A CDN region fails or loses its cache while a popular video is being watched.',
@@ -853,6 +894,7 @@ export const videoStreaming: Design = {
       '2 million uploads a day, 200 s long on average at 8 Mbps, sent in parts of 16 MB, with a peak of three times the average rate.',
       'The base ladder is four video rungs (240p at 0.3 Mbps, 360p at 0.7, 480p at 1.2 and 720p at 2.4) and one audio track at 128 kbps, about 4.7 Mbps in all; encoding it costs about 2 core-seconds per second of video.',
       'The CDN serves 95% of segment requests from cache.',
+      'About 1% of videos pass the view threshold and get 1080p at about 5 Mbps; encoding that one rung costs about as much as the whole base ladder, 2 core-seconds per second of video.',
     ],
     estimates: [
       {
@@ -887,22 +929,27 @@ export const videoStreaming: Design = {
       },
       {
         label: 'Transcode tasks',
-        value: '~100 tasks/s, ~300/s at peak',
-        math: '400M s of video ÷ 60 s per task ≈ 6.7M video tasks + 2M audio tasks ≈ 8.7M a day ÷ 86,400 ≈ 100/s. One task is 60 s × 2 core-seconds = 120 core-seconds, about 30 s on four cores',
+        value: '~116 tasks/s, ~350/s at peak',
+        math: 'Tasks are cut per video, so the average 200 s video is 4 tasks (three of 60 s and one of 20 s), not 3.3: 2M × 4 = 8M video tasks + 2M audio tasks = 10M a day ÷ 86,400 ≈ 116/s. A full task is 60 s × 2 core-seconds = 120 core-seconds, about 30 s on four cores',
       },
       {
         label: 'Segment objects',
         value: '~500M new objects a day',
         math: '400M s of video ÷ 4 s per segment × 5 tracks (four video rungs and audio) = 500M ≈ 5,800 writes/s. Init segments and manifests add about a dozen small objects per video, 24M more',
       },
+      {
+        label: '1080p upgrades',
+        value: '~90 cores, ~2.5 TB a day',
+        math: '1% of 2M uploads = 20K videos × 200 s = 4M s of video a day × 2 core-seconds ÷ 86,400 ≈ 93 cores. 4M s × 5 Mbps ÷ 8 = 2.5 TB a day. Both are about 1% or less of the base ladder’s cost',
+      },
     ],
     implications: [
       'Ingest is tens of gigabits a second of long-lived transfers, so the bytes go straight to object storage with signed URLs and the API handles only small control requests.',
       'Peak egress is in the terabits, far beyond one region and mostly repeated bytes. A CDN is required, not an optimization, and the 5% that misses is still 100K requests a second, which is why a shield sits in front of storage.',
       'There are about 2,000 plays per upload and each record is around a kilobyte, so metadata is served from cache and read replicas while one primary takes the writes.',
-      'Transcoding needs thousands of cores on average and three times that at peak. That is hundreds of machines, which only pays off if the fleet scales with the queue and can use cheap, interruptible capacity; tasks of a minute that are safe to repeat make that possible. A hundred tasks a second is also too many to launch one container each, so long-running workers pull them from a queue.',
+      'Transcoding needs thousands of cores on average and three times that at peak. That is hundreds of machines, which only pays off if the fleet scales with the queue and can use cheap, interruptible capacity; tasks of a minute that are safe to repeat make that possible. More than a hundred tasks a second is also too many to launch one container each, so long-running workers pull them from a queue.',
       'Storage grows by hundreds of terabytes a day and most of it is originals and renditions of videos that are rarely watched. That forces the small base ladder with more rungs only on demand, and a colder storage class for originals after 30 days.',
-      'Hundreds of millions of small objects a day make listing useless, so every key is derived from the attempt’s path, the rendition and the segment number, and nothing in the read path ever lists a bucket.',
+      'Hundreds of millions of small objects a day make listing a bucket far too slow to serve from, so every key is derived from the attempt’s path, the rendition and the segment number, and nothing in the read path ever lists.',
     ],
   },
   infrastructure: {
@@ -913,7 +960,7 @@ export const videoStreaming: Design = {
       {
         part: 'Video API',
         service:
-          'Two services on Amazon ECS with AWS Fargate, each behind its own Application Load Balancer: the creator service for the creator routes (create, resume, complete) and the play service for metadata reads; Amazon Cognito for creators; AWS WAF',
+          'Two services on Amazon ECS with AWS Fargate, each behind its own Application Load Balancer: the creator service for the creator routes (create, resume, complete, edit) and the play service for metadata reads; Amazon Cognito for creators; AWS WAF',
         why: 'Small control requests only: create, resume, complete, metadata. The bytes never pass through it. The creator service, about 70 calls a second on average (three per upload at 23 uploads a second: create, complete and on average one resume or status call), is kept apart from the 200K plays a second, so a flood of plays cannot starve uploads, each side has its own error counts, and only the role of the creator service can sign upload URLs.',
         watch:
           'TargetResponseTime; WAF BlockedRequests on upload creation. Per load balancer, HTTPCode_Target_5XX_Count plus HTTPCode_ELB_5XX_Count over RequestCount, because the target count leaves out the errors the load balancer generates when no target answers. RequestCount is not reported while no target is registered, so the two alarms on this ratio count missing data as breaching.',
@@ -958,7 +1005,7 @@ export const videoStreaming: Design = {
       {
         part: 'Segment storage',
         service:
-          'Amazon S3, keys made of video id, encoding version and attempt token, then rendition and segment number',
+          'Amazon S3, keys made of a random video id, encoding version and attempt token, then rendition and segment number',
         why: 'Objects are written once, with conditional writes, and read only by CloudFront; nothing in the read path lists the bucket.',
         watch:
           '503 Slow Down responses, counted in 5xxErrors, which mean a prefix is taking requests faster than S3 has scaled for; GetRequests as the origin load.',
@@ -980,7 +1027,7 @@ export const videoStreaming: Design = {
         part: 'Sweeper and notifications',
         service:
           'Amazon EventBridge Scheduler and AWS Lambda; Amazon SNS for creator notifications',
-        why: 'The backstop for lost events, a complete that crashed halfway and dead workflows; it also deletes the paths of attempts that did not publish, once the video is ready on another path or failed. SNS carries the "your video is ready" message, deduplicated by video id.',
+        why: 'The backstop for lost events, a complete that crashed halfway and dead workflows; it also deletes the paths of attempts that did not publish, once the video is ready on another path or failed. SNS carries the "your video is ready" message at least once, and the creator’s app shows one per video id.',
         watch:
           'Custom metrics, published on every run: age of the oldest stuck video, time from complete to ready, and videos marked failed against videos completed. Their alarms treat missing data as breaching, because a sweeper that dies publishes nothing. Lambda Invocations and Errors for the sweeper itself, with an alarm on no successful run in 15 minutes.',
       },
@@ -1002,13 +1049,13 @@ export const videoStreaming: Design = {
     ],
     limits: [
       'An S3 multipart upload has at most 10,000 parts, each at least 5 MiB except the last, so part size grows with file size; parts of 16 MB cover files up to 160 GB, and the 2 GB example is 125 parts.',
-      'A presigned URL lasts at most 7 days when signed with long-term credentials, and dies with the credentials when signed with temporary ones. The creator service signs with its task role, whose credentials rotate every 1 to 6 hours, so upload URLs are valid for an hour at most and the app asks for fresh ones when one is refused.',
-      'S3 serves at least 3,500 writes and 11,000 reads a second per partitioned prefix and adds partitions as traffic grows, answering 503 Slow Down in the meantime. A slash in a key means nothing to it; keys here start with the video id, so requests spread over many prefixes. 500M new objects a day is about 5,800 writes a second.',
+      'A presigned URL lasts at most 7 days when signed with long-term credentials, and dies with the credentials when signed with temporary ones. The creator service signs with its task role, whose temporary credentials are valid for six hours by default and are rotated by the ECS agent. A URL signed late in that window dies with the credentials, before its own expiry, so upload URLs are valid for an hour at most and the app asks for fresh ones when one is refused.',
+      'S3 serves at least 3,500 writes and 11,000 reads a second per partitioned prefix and adds partitions as traffic grows, answering 503 Slow Down in the meantime. A slash in a key means nothing to it; keys here start with the video id, which is random and not time-ordered, so writes spread over a stable set of prefixes that S3 partitions once. An id that grows with time would put every new write at the end of the key range. 500M new objects a day is about 5,800 writes a second, above the 3,500 that one partitioned prefix is sure to take.',
       'A Spot instance gets a two-minute notice before it is reclaimed, which is why a task is one minute of video and encodes in about 30 s. The visibility timeout on the task queue is 2 minutes, below the 3-minute backlog alarm; a worker extends it while it encodes and, with a notice, hands its task back at once. A task counts toward ApproximateAgeOfOldestMessage until it is deleted, so every task is sized to finish well inside those 3 minutes, and the audio of a long video is cut into several tasks. The queue keeps a message for 30 minutes, the same as the task timeout.',
       'ApproximateAgeOfOldestMessage leaves out a message once it has been received three times without being deleted. The start queue has a visibility timeout of 2 minutes and a dead-letter queue after five receives, so behind a starter that receives and fails, the oldest message still counted is about 4 minutes old, past the 2-minute threshold of the sweeper’s hold and of the alarm. If new messages stop as well, every message leaves the metric after its third receive, so the hold and the alarm also look at the dead-letter queue, where those messages land about 10 minutes in. Between the two, sweeper runs 5 minutes apart can count two tries on a video, never the third.',
       'Starting a Standard workflow again with the same name and input returns the running execution, and fails with ExecutionAlreadyExists once it has closed; the name can be reused only 90 days later. That makes the name an idempotency key for starting a workflow.',
       'An inline Map state runs at most 40 iterations at once, so a two-hour video (120 tasks) runs 40 tasks at a time. A Distributed Map runs 10,000, but only 1,000 Map Runs can be open per account, fewer than the videos in flight here.',
-      'By default Step Functions accepts about 300 new Standard executions a second in the three largest regions and 150 elsewhere; the peak of 70 uploads a second fits. The tighter quotas are per task: SendTaskSuccess refills at 500 a second in the largest regions and 300 elsewhere, against 300 tasks a second at peak, and state transitions at 5,000 and 800 a second, against a few per task. All three can be raised.',
+      'By default Step Functions accepts about 300 new Standard executions a second in the three largest regions and 150 elsewhere; the peak of 70 uploads a second fits. The tighter quotas are per task: SendTaskSuccess refills at 500 a second in the largest regions and 300 elsewhere, against about 350 tasks a second at peak, and state transitions at 5,000 and 800 a second, against a few per task. The largest regions fit; elsewhere those two need an increase, and all three can be raised.',
       'An Aurora cluster has at most 15 read replicas; with the cache in front, a few are enough.',
     ],
   },
@@ -1048,7 +1095,7 @@ export const videoStreaming: Design = {
       name: 'Processing falling behind',
       metric: 'SQS ApproximateAgeOfOldestMessage on the task queue above 3 min for 5 min',
       meaning:
-        'The first bottleneck: not enough transcoding capacity, often a Spot shortage; add instance types or on-demand capacity. It fires while the 10-minute target can still be met. Past 30 minutes of backlog workflows time out, and the sweeper starts no new attempt until this age is back under 3 min.',
+        'The first bottleneck: not enough transcoding capacity, often a Spot shortage; add instance types or on-demand capacity. It fires about 8 minutes into a growing backlog, when the videos at the head of the queue are close to missing the 10-minute target and those behind them can still meet it if capacity arrives; the fleet has been scaling on the same age since before that, so the alarm means scaling was not enough. Past 30 minutes of backlog workflows time out, and the sweeper starts no new attempt until this age is back under 3 min.',
     },
     {
       name: 'Slow time to ready',
@@ -1140,7 +1187,7 @@ export const videoStreaming: Design = {
       'At 10x, creators far from the region see slow uploads. Parts are accepted by storage in the nearest region and the original is copied to the processing region afterwards.',
       'At 100x, the object count and the request rate per video favor one file per rendition, read with byte ranges, over one object per segment.',
       'At 100x, egress dominates cost. Popular videos are re-encoded with more efficient codecs, where the extra compute is paid back by the bytes saved, and caches are placed inside access networks.',
-      'At 100x, the metadata database is sharded by video id; until then one primary with replicas and a cache is enough, because writes are a few hundred a second.',
+      'At 100x, about 16,000 metadata writes a second on average, the metadata database is sharded by video id; until then one primary with replicas and a cache is enough, because even at 10x writes are about 1,600 a second on average and under 5,000 at peak.',
     ],
     firstBottleneck:
       'Transcoding capacity. It is the only tier where a unit of work costs minutes of CPU, and uploads arrive in bursts, so a spike shows up first as tasks waiting in the queue and a slower time to ready. Storage and delivery are handed to services that scale horizontally, and metadata is small. The fix is to scale transcoders on the age of the oldest task, and to give short videos priority so most creators still see their video within minutes.',
