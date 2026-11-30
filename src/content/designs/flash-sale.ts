@@ -12,12 +12,12 @@ export const flashSale: Design = {
       'A sale opens at a set time for one item with limited stock: 20,000 units in the running example.',
       'Buyers can join a waiting room up to 15 minutes before the start and see their place in line.',
       'An admitted buyer reserves up to 2 units and then has 5 minutes to pay.',
-      'Unpaid reservations go back on sale, and buyers still in line get a chance at them.',
+      'Unpaid reservations go back on sale, and buyers still in line get a chance at them, as do admitted buyers who were turned away.',
       'A buyer can see their own reservations, so a lost answer is never a lost unit.',
     ],
     nonFunctional: [
       'Never sell more units than the stock, even with a million requests in the first second: units reserved or paid stay within it, and an excess caused by a fault is found within minutes and cancelled before anything ships.',
-      'Fair: everyone waiting at the start gets a random place, so a faster script gains nothing.',
+      'Fair order of admission: everyone waiting at the start gets a random place, so connecting a few milliseconds earlier gains nothing. Among admitted buyers the first to reserve wins, which the limit per buyer bounds.',
       'Buyers get a clear answer quickly: a place in line within seconds, and reserved or "all units held" within about a minute of the start.',
       '99% of reserve calls from admitted buyers are answered within 300 ms.',
       'The rest of the store keeps working while the sale runs: the sale has its own fleet, stores and payment budget.',
@@ -53,7 +53,7 @@ export const flashSale: Design = {
     {
       name: 'Hold',
       description:
-        'The record in the stock counter for one reservation: buyer, quantity, deadline and whether it is still held or released. Looked up by idempotency key.',
+        'The record in the stock counter for one reservation: buyer, quantity, deadline and whether it is still held or released. Looked up by idempotency key, which is scoped to the account and the sale.',
     },
     {
       name: 'Reservation',
@@ -83,13 +83,13 @@ export const flashSale: Design = {
       method: 'POST',
       path: '/sales/{id}/pass',
       description:
-        'Body: ticket. Returns an admission pass once the line has reached the ticket. One live pass per ticket: a new one is issued only when the last has expired.',
+        'Body: ticket. Returns an admission pass once the line has reached the ticket. One live pass per ticket: a repeated call while it is live returns the same pass, with the same expiry, and a new one is issued only when the last has expired.',
     },
     {
       method: 'POST',
       path: '/sales/{id}/reservations',
       description:
-        'Header: admission pass. Body: quantity, idempotencyKey. Returns 201 with a reservation and its deadline; the same key returns the same reservation. 409 when all units are held, 410 when sold out, 422 over the limit per buyer, 503 while the sale is paused.',
+        'Header: admission pass. Body: quantity, idempotencyKey. Returns 201 with a reservation and its deadline; the key is scoped to the account and the sale, and the same key returns the same reservation. 403 without a valid pass, 409 when all units are held, 410 when sold out, 422 over the limit per buyer, 503 while the sale is paused.',
     },
     {
       method: 'GET',
@@ -211,7 +211,7 @@ export const flashSale: Design = {
       {
         title: 'Serve the page from the edge',
         narration:
-          'The sale page is static and cached at the edge, with a countdown driven by the server clock. In the last minute a million buyers refresh it every couple of seconds. Basic bot checks run there too: rate limits per address, and a challenge for traffic that looks automated.',
+          'The sale page is static and cached at the edge, with a countdown driven by the server clock. In the last minute up to a million buyers refresh it every couple of seconds, 500,000 requests a second at most. Basic bot checks run there too: rate limits per address, and a challenge for traffic that looks automated.',
         tradeoff:
           'Rendering the page from origin would melt it minutes before the sale even starts. A static page costs some flexibility, such as showing live stock on it, and in exchange the edge absorbs the refresh traffic at no cost to the backend.',
         nodes: ['buyers', 'edge'],
@@ -247,7 +247,7 @@ export const flashSale: Design = {
         narration:
           'A waiting room joins. Buyers who arrive before the start join it and get a signed ticket with a random draw; at opening time the draws become the order of the line. Later arrivals get the next number at the back. While they wait, buyers poll a small status object at the edge every 5 seconds.',
         tradeoff:
-          'Letting everyone hit checkout at once and rejecting the overflow rewards whoever retries fastest, which means scripts. A waiting room costs an extra hop and a page that buyers watch, and in exchange the load behind it is flat and the order is fair.',
+          'Letting everyone hit checkout at once and rejecting the overflow rewards whoever retries fastest, which means scripts. A waiting room costs an extra hop and a page that buyers watch, and in exchange the load behind it is flat and the order of admission is fair.',
         nodes: ['edge', 'room'],
         travel: [['edge', 'room']],
         short: 'Waiting room',
@@ -317,9 +317,9 @@ export const flashSale: Design = {
       {
         title: 'All units held stops the line',
         narration:
-          'The room now also reads the counter: each second it reads the units still available and, in that second, admits no more buyers than that. About 25 seconds after the start the counter reaches zero: the line stops, and the status at the edge tells everyone that all units are held and some may return. Buyers then poll every 30 seconds.',
+          'The room now also reads the counter: each second it reads the units still available and, in that second, admits no more buyers than that. About 25 seconds after the start the counter reaches zero: the line stops, and the status at the edge tells everyone that all units are held and some may return. Buyers then poll every 30 seconds, and go back to 5 when a poll shows the line moving again.',
         tradeoff:
-          'Without this, a million buyers would each walk through checkout just to hear no. Admitted buyers take about 10 seconds to press buy, so the room keeps admitting while the counter still shows stock: about 25,000 buyers are admitted for 15,400 reservations, and the counter turns the rest away correctly. "Sold out" is only announced when every unit is paid.',
+          'Without this, a million buyers would each walk through checkout just to hear no. Admitted buyers take about 10 seconds to press buy, so the room keeps admitting while the counter still shows stock: about 25,000 buyers are admitted for 15,400 reservations, and the counter turns the rest away correctly. Among the admitted, the counter serves whoever reserves first, so a script that was admitted beats a person who hesitates; the random place decides who gets in, not who is quickest once in. "Sold out" is only announced when every unit is paid.',
         nodes: ['counter', 'room', 'edge'],
         travel: [['room', 'counter']],
         short: 'All held',
@@ -353,7 +353,7 @@ export const flashSale: Design = {
           errorRate: '0.02%',
           custom: [
             { label: 'Payments / s at peak', value: '200' },
-            { label: 'Pay p95', value: '300 ms' },
+            { label: 'Pay p95', value: '~1 s' },
           ],
         },
         load: { checkout: 30, payments: 45, log: 30, writer: 25, db: 20 },
@@ -373,7 +373,7 @@ export const flashSale: Design = {
         short: 'Release',
         metrics: {
           users: '1M',
-          requestsPerSecond: '33K',
+          requestsPerSecond: '33K to 200K',
           p95Latency: '30 ms',
           errorRate: '0.02%',
           custom: [{ label: 'Units returned', value: '~4,000' }],
@@ -454,7 +454,7 @@ export const flashSale: Design = {
           from: 'app',
           to: 'edge',
           label: 'GET /sales/s42/status every 5 s',
-          note: 'A small object cached at the edge for one second. A million buyers polling is 200,000 requests a second at the edge. Concurrent misses for the same object at an edge location are collapsed into one origin request, so the origin sees roughly one request a second per edge location, a few hundred to a few thousand in total.',
+          note: 'A small object cached at the edge for one second. A million buyers polling is 200,000 requests a second at the edge. Concurrent misses for the same object at an edge location are collapsed into one origin request, so the origin sees a few hundred to a few thousand requests a second in total, not the polls.',
         },
       ],
     },
@@ -495,7 +495,7 @@ export const flashSale: Design = {
           from: 'room',
           to: 'edge',
           label: 'PUT status {open, through 5,000, early 1M}',
-          note: 'Written once a second with the time of the update. It also carries what the room needs to start again: the opened flag, the early count, the last sequence number given to a late arrival and "admitted through". An app that sees a status older than 10 seconds shows "paused", so a stopped room is visible and admits nobody.',
+          note: 'Written once a second, with the time of the update, by the task whose call ran the advance script for that second, so each second has one writer; a write that lands late is replaced a second later, and an app never moves "admitted through" backwards. It also carries what the room needs to start again: the opened flag, the early count, the last sequence number given to a late arrival and "admitted through". An app that sees a status older than 10 seconds shows "paused", so a stopped room is visible and admits nobody. The app measures that age with the offset to the server clock it already has from the countdown, not with the device clock alone.',
         },
         {
           from: 'app',
@@ -513,7 +513,7 @@ export const flashSale: Design = {
           from: 'room',
           to: 'store',
           label: 'check place 4,200 ≤ 5,000, record the pass',
-          note: 'The room verifies the signature of the ticket and that it belongs to the signed-in account, computes the place again on its side, and records when the pass expires. A ticket has one live pass at a time: a new one is issued only when the last has expired, so a pass can be renewed after a pause or for a later wave and never multiplied.',
+          note: 'The room verifies the signature of the ticket and that it belongs to the signed-in account, computes the place again on its side from the draw or number it stored for the account, using the one in the ticket only when its store has none, and records when the pass expires. A ticket has one live pass at a time: a repeat while it is live signs the same account, sale and expiry again, so an app that lost the answer gets its pass back; a new expiry is issued only when the last has passed, so a pass can be renewed after a pause or for a later wave and never multiplied.',
         },
         {
           from: 'room',
@@ -548,7 +548,7 @@ export const flashSale: Design = {
           from: 'checkout',
           to: 'counter',
           label: 'script: reserve 2 for a7, key k-91',
-          note: 'One atomic script: the sale must be armed, the key must be new, a7 must stay within 2 units and stock must cover 2. Then stock goes from 13,480 to 13,478, a7 is at 2, and hold r-5521 is recorded with its deadline and listed as not yet written.',
+          note: 'One atomic script: the sale must be armed, the key must be new for a7 in this sale, a7 must stay within 2 units and stock must cover 2. Then stock goes from 13,480 to 13,478, a7 is at 2, and hold r-5521 is recorded with its deadline and listed as not yet written.',
         },
         {
           from: 'counter',
@@ -657,13 +657,13 @@ export const flashSale: Design = {
           from: 'app',
           to: 'checkout',
           label: 'POST /reservations/r-5521/pay {token, key p-3}',
-          note: 'The card was collected by the payment provider; the store only sees a token. The app makes a payment key once per press of pay and sends it again on a retry. No pass is needed: the reservation belongs to the signed-in account.',
+          note: 'The card was collected by the payment provider; the store only sees a token. The app makes a payment key once per press of pay and sends it again on a retry. No pass is needed: the reservation belongs to the signed-in account. The id names its sale and its bucket is a hash of the id, so checkout reads the item without an index.',
         },
         {
           from: 'checkout',
           to: 'table',
           label: 'UPDATE add attempt p-3 WHERE reserved',
-          note: 'Records that a payment started under key p-3, only while the status is reserved. A repeat with p-3 finds the attempt and reuses it, so one press of pay is one attempt however often it is sent. The answer carries the deadline; if it has passed, checkout stops here with 410. If the reservation is already paid, checkout answers 200 paid and starts nothing; if it has expired or was cancelled, 410.',
+          note: 'Records that a payment started under key p-3, only while the status is reserved. A repeat with p-3 finds the attempt and reuses it, so one press of pay is one attempt however often it is sent. The answer carries the deadline. If it has passed and p-3 is a new attempt, checkout stops here with 410; a repeat of an attempt recorded before the deadline goes on while the status is still reserved, and the write to paid settles it against the sweeper. If the reservation is already paid, checkout answers 200 paid and starts nothing; if it has expired or was cancelled, 410.',
         },
         {
           from: 'checkout',
@@ -681,7 +681,7 @@ export const flashSale: Design = {
           from: 'checkout',
           to: 'psp',
           label: 'capture, key r-5521-p-3',
-          note: 'Money moves only after the reservation is paid. If checkout crashes here, the sweeper captures paid reservations that are still not captured after a minute, with the same key.',
+          note: 'Money moves only after the reservation is paid. If checkout crashes here, the sweeper captures paid reservations that are still not captured after a minute, with the same key. Its captures and voids run under a limit of their own, 20 calls in flight, outside the 300 of checkout.',
         },
         {
           from: 'checkout',
@@ -753,7 +753,7 @@ export const flashSale: Design = {
           from: 'room',
           to: 'counter',
           label: 'read available: 4,000',
-          note: 'About 4,000 units come back between about 6 and 7.5 minutes after the start, since the first holds were taken in the first 25 seconds. The room admits 1,000 buyers a second again until none are available.',
+          note: 'About 4,000 units come back between about 6 and 7.5 minutes after the start, since the first holds were taken in the first 25 seconds. The room admits 1,000 buyers a second again until none are available. Apps were polling every 30 seconds, so a buyer whose place is reached notices within 30 seconds and the app goes back to polling every 5. Buyers who were admitted earlier and turned away keep their place: their app polls the same status, and when the line moves again they renew their pass and reserve without a new admission, outside the 1,000 a second. Their places were earlier, so this keeps the order of the line. This wave is slower to start than the first: if the 4,000 units, about 3,100 reservations, return in one run, they are all held again within about 24 seconds, with at most about 24,000 more buyers admitted for them. That is the bound with nobody left from the first wave. If all 10,000 turned away then are still there, it is about 17 seconds and 17,000, and their renewals add about 330 pass requests and reserve calls a second, inside the 2,000 calls a second checkout is sized for.',
         },
       ],
     },
@@ -836,13 +836,13 @@ export const flashSale: Design = {
           from: 'ops',
           to: 'sweeper',
           label: 'rebuild s42',
-          note: 'Started by the sweeper or the waiting room the moment either finds no armed mark on an open sale, by the drift alarm, by the on-call, or by the setup of every sale: the first "rebuild" of a sale finds no reservations and sets the counter to the full stock. A conditional write on the sale record starts each rebuild under a new generation number and lets one run at a time; a rebuild that has not finished after five minutes can be replaced, and the script that arms the counter refuses an older generation, so a slow first job cannot overwrite a newer counter. After three automatic rebuilds in an hour the sale stays paused and the on-call is paged.',
+          note: 'Started by the sweeper or the waiting room the moment either finds no armed mark on an open sale, by the drift alarm, by the on-call, or by the setup of every sale: the first "rebuild" of a sale finds no reservations and sets the counter to the full stock. A conditional write on the sale record starts each rebuild under a new generation number and lets one run at a time; a rebuild that has not finished after five minutes can be replaced, and the script that arms the counter refuses an older generation, so a slow first job cannot overwrite a newer counter. A rebuild takes well under a minute; one that hangs keeps the sale paused and misses the 5-minute target for drift, and the Reserve errors alarm, which fires during a pause, tells the on-call. After three automatic rebuilds in an hour the sale stays paused and the on-call is paged.',
         },
         {
           from: 'sweeper',
           to: 'counter',
           label: 'remove the armed mark',
-          note: 'Every script checks this mark first. A store that comes back empty has no mark either, so a counter is never used before a rebuild has set it.',
+          note: 'Every script checks this mark first. The same step writes the generation of this rebuild into the counter store, and the arming script arms only when the generation it finds there is its own: a job that finds a newer one, or none because the store came back empty in between, stops and a new rebuild starts. A store that comes back empty has no mark either, so a counter is never used before a rebuild has set it.',
         },
         {
           from: 'checkout',
@@ -872,7 +872,7 @@ export const flashSale: Design = {
           from: 'checkout',
           to: 'counter',
           label: 'reserve works again',
-          note: 'The next drift check comes with the next run of the sweeper. If the table alone shows more units reserved or paid than the stock, because a reservation was written after the query, the sweeper pauses the sale at once by removing the armed mark, cancels the newest reservations beyond the stock with a conditional write, and voids or refunds their payments. A rebuild follows and counts the cancelled ones as released, so their units are not returned twice.',
+          note: 'The next drift check comes with the next run of the sweeper. If the table alone shows more units reserved or paid than the stock, because a reservation was written after the query, the sweeper pauses the sale in that same run by removing the armed mark, cancels the newest reservations beyond the stock with a conditional write, and voids or refunds their payments. A rebuild follows and counts the cancelled ones as released, so their units are not returned twice.',
         },
       ],
     },
@@ -942,7 +942,7 @@ export const flashSale: Design = {
         },
       ],
       choice:
-        'All three in layers: challenges at the edge, one ticket per account with a limit of 2 units enforced in the counter, and an audit before shipping. The random line removes the main reward for speed.',
+        'All three in layers: challenges at the edge, one ticket per account with a limit of 2 units enforced in the counter, and an audit before shipping. The random line removes the reward for connecting first, and the limit of 2 bounds what a quick script wins once it is admitted.',
     },
     {
       question: 'What happens when the counter store fails?',
@@ -1008,7 +1008,7 @@ export const flashSale: Design = {
         },
       ],
       choice:
-        'The signed pass, valid for 5 minutes. Replay by the same account gains nothing, because the counter enforces the limit of 2 units per account whatever the number of calls, and the idempotency key makes a repeat return the same reservation. The private key exists per sale and only the waiting room can read it.',
+        'The signed pass, valid for 5 minutes. Replay by the same account gains nothing, because the counter enforces the limit of 2 units per account whatever the number of calls, and the idempotency key makes a repeat return the same reservation. The private key exists per sale and only the waiting room can read it; it signs tickets and passes alike.',
     },
     {
       question: 'How do we keep the sale from taking the store down?',
@@ -1030,7 +1030,7 @@ export const flashSale: Design = {
         },
       ],
       choice:
-        'A separate cell: the waiting room and sale checkout run on their own fleets with their own stores, the stock of the sale is moved out of normal inventory beforehand, payment calls are capped at 300 in flight, a fixed share per checkout task, and the order writer inserts into the store’s database one batch per stream shard at a time.',
+        'A separate cell: the waiting room and sale checkout run on their own fleets with their own stores, the stock of the sale is moved out of normal inventory beforehand, payment calls are capped at 300 in flight, a fixed share per checkout task, with 20 more for the sweeper’s captures and voids, and the order writer inserts into the store’s database one batch per stream shard at a time.',
     },
   ],
   wrapUp:
@@ -1040,7 +1040,7 @@ export const flashSale: Design = {
       {
         property: 'No oversell',
         promise:
-          'Units in reservations that are reserved or paid stay within the stock as long as the counter and the table agree: the counter decrements in one atomic script and acknowledges only after the write is in a log in several zones, and a counter is used only after a rebuild has armed it. A check every minute compares the two. If the table ever shows more units than the stock, the sale pauses at once and the newest reservations beyond it are cancelled, voided or refunded, and their orders marked cancelled; a counter that drifts without that is rebuilt within 5 minutes.',
+          'Units in reservations that are reserved or paid stay within the stock as long as the counter and the table agree: the counter decrements in one atomic script and acknowledges only after the write is in a log in several zones, and a counter is used only after a rebuild has armed it. A check every minute compares the two. If the table ever shows more units than the stock, the sale pauses on the sweeper run that sees it and the newest reservations beyond it are cancelled, voided or refunded, and their orders marked cancelled; a counter that drifts without that is rebuilt within 5 minutes.',
       },
       {
         property: 'Reservation',
@@ -1065,7 +1065,7 @@ export const flashSale: Design = {
       {
         property: 'Fair order',
         promise:
-          'Everyone who joins before the start has the same chance at every place in line. A ticket is one per account, and joining again returns the same ticket.',
+          'Everyone who joins before the start has the same chance at every place in line. A ticket is one per account, and joining again returns the same ticket. This covers the order of admission only: among admitted buyers the counter serves whoever reserves first.',
       },
       {
         property: 'Orders',
@@ -1083,9 +1083,9 @@ export const flashSale: Design = {
       'The edge honors the one-second cache time of the status object.',
     ],
     doesNotGuarantee: [
-      'A unit for every admitted buyer. About 25,000 buyers are admitted for the first 15,400 reservations; the counter decides, and the rest hear "all units are held".',
+      'A unit for every admitted buyer. About 25,000 buyers are admitted for the first 15,400 reservations; the counter serves them in the order they reserve, so a quick buyer or a script that was admitted beats a slower one, and the rest hear "all units are held". A wave of returned units admits more buyers per unit still: up to about 24,000 new ones for 3,100 reservations, besides the buyers turned away earlier, who renew their pass and reserve again.',
       'Strict first come, first served. Early arrivals are in random order on purpose, and a returned unit goes to whoever reserves it first among admitted buyers.',
-      'An exact place in line. The place is computed by the app from a status up to a second old, and early places are estimates until the start.',
+      'An exact place in line. The place is computed by the app from a status up to about two seconds old, written once a second and cached for one more, and early places are estimates until the start.',
       'That returned units are available at once. An unpaid unit is back on sale 6 to 7 minutes after it was reserved, 8 at worst.',
       'One ticket per person. It is one per account; a person with many real accounts gets many draws, which the account rules and the audit limit but do not remove.',
       'A second chance for a payment that started in time and was answered too late: the hold expires and the buyer is not charged.',
@@ -1180,7 +1180,7 @@ export const flashSale: Design = {
     assumptions: [
       'One sale of 20,000 units with a limit of 2 per buyer and 1.3 units per reservation on average.',
       '1 million buyers on the sale page at the start. A buyer who has not joined the line refreshes the page about every 2 seconds in the last minute, and joins peak at 20,000 a second.',
-      'Buyers in line poll the status every 5 seconds, and every 30 seconds once all units are held.',
+      'Buyers in line poll the status every 5 seconds, and every 30 seconds once all units are held, going back to 5 when a poll shows the line moving again.',
       'The room admits 1,000 buyers a second, and an admitted buyer takes about 10 seconds to choose and press buy.',
       'A hold lasts 5 minutes, and 20% of holds are never paid.',
       'The sweeper runs once a minute and expires a hold 60 seconds after its deadline. The scheduler starts each run somewhere inside its minute, so two runs are usually 60 seconds apart and at worst almost two minutes.',
@@ -1189,7 +1189,7 @@ export const flashSale: Design = {
       {
         label: 'Edge requests',
         value: 'up to 500K/s before the start, 1M/s with no line, 200K/s in line',
-        math: '1M buyers ÷ 2 s = 500K page requests/s if nobody had joined early, the upper bound the edge is sized for. One click each in the first second = 1M/s. 1M ÷ 5 s = 200K status polls/s, dropping to 1M ÷ 30 s ≈ 33K/s once all units are held',
+        math: '1M buyers ÷ 2 s = 500K page requests/s if nobody had joined early, the upper bound the edge is sized for. One click each in the first second = 1M/s. 1M ÷ 5 s = 200K status polls/s, dropping to 1M ÷ 30 s ≈ 33K/s once all units are held, and back toward 200K/s for the seconds a wave of returned units is open',
       },
       {
         label: 'Reservations to hold everything',
@@ -1204,7 +1204,7 @@ export const flashSale: Design = {
       {
         label: 'Reserve calls and durable writes',
         value: '1,000/s, about 63/s per bucket',
-        math: 'The admission rate caps successful reserves at 1,000/s, one write each. 1,000 ÷ 16 buckets ≈ 63 writes/s per bucket. Checkout is sized for 2,000 calls/s to cover retries and refusals',
+        math: 'The admission rate caps successful reserves at 1,000/s, one write each. 1,000 ÷ 16 buckets ≈ 63 writes/s per bucket. Checkout is sized for 2,000 calls/s to cover retries and refusals, and the about 330 calls/s that buyers turned away earlier add while a wave of returned units is open',
       },
       {
         label: 'Payments',
@@ -1214,7 +1214,7 @@ export const flashSale: Design = {
       {
         label: 'Units returned',
         value: '~4,000, 6 to 7 minutes after each was reserved',
-        math: '15,400 × 20% ≈ 3,100 unpaid reservations × 1.3 ≈ 4,000 units. 5 min hold + 60 s wait + up to 60 s until the next run = 6 to 7 minutes; when two runs land almost two minutes apart it is 8 at worst',
+        math: '15,400 × 20% ≈ 3,100 unpaid reservations × 1.3 ≈ 4,000 units. 5 min hold + 60 s wait + up to 60 s until the next run = 6 to 7 minutes; when two runs land almost two minutes apart it is 8 at worst. Held again: a reached buyer notices within 30 s of polling and takes 10 s to buy, so reserves build up as 1,000 × (t − 10)² ÷ 60 and reach 3,100 at t ≈ 24 s, with about 24,000 buyers admitted by then. That is the upper bound, with nobody left from the first wave: the 10,000 turned away then need no new admission, only a new pass. If all of them stayed, polling every 30 s, they add 10,000 ÷ 30 ≈ 330 reserves/s, so 330 × (t − 10) on top, and the 3,100 are reached at t ≈ 17 s with about 17,000 newly admitted',
       },
       {
         label: 'Reservations in the whole sale',
@@ -1231,7 +1231,7 @@ export const flashSale: Design = {
       'The page and the status are the only things a million buyers touch, so both are static objects at the edge. The origin sees joins once per buyer and about 1,000 pass requests a second.',
       'A million clicks in one second against 20,000 units means 98% of buyers cannot win. The waiting room turns that into 1,000 buyers a second, which a small fleet handles, and tells the rest where they stand.',
       'At 1,000 reserves a second one database row would be at its limit with every rejection added on top. The counter is in memory, and the durable writes spread over 16 buckets at about 63 a second each.',
-      'The whole first wave is over in about 25 seconds, faster than any autoscaling or alarm reacts. Fleets are sized and started before the sale, the admission rate comes from a rehearsal, and alarms protect the minutes after.',
+      'The whole first wave is over in about 25 seconds, faster than autoscaling or a one-minute alarm reacts. Fleets are sized and started before the sale, the admission rate comes from a rehearsal, and alarms protect the minutes after.',
       'Payments are the slow part: 12,300 in 5 minutes, bursting to 200 a second. That is why reserve and pay are separate calls and payment calls are capped in flight.',
       'The data is tiny. Nothing here needs sharding; it needs correctness under a burst and isolation from the rest of the store.',
     ],
@@ -1276,7 +1276,7 @@ export const flashSale: Design = {
       {
         part: 'Reservations',
         service:
-          'Amazon DynamoDB, on-demand, keyed by sale and bucket with the reservation id as sort key; a sparse global secondary index of open reservations by deadline and a second index by account; DynamoDB Streams',
+          'Amazon DynamoDB, on-demand, keyed by sale and bucket with the reservation id as sort key, where the id names its sale and the bucket is a hash of the id, so a reservation is read from its id alone; a sparse global secondary index of open reservations by deadline and a second index by account; DynamoDB Streams',
         why: 'Conditional writes decide every state change, and strongly consistent queries of the table rebuild the counter. Sixteen buckets keep each key far below the write limit of a partition. The index by account serves the list of a buyer, and the sale record is one more item in the table.',
         watch:
           'ThrottledRequests and WriteKeyRangeThroughputThrottleEvents, ConditionalCheckFailedRequests, SuccessfulRequestLatency and SystemErrors.',
@@ -1284,7 +1284,7 @@ export const flashSale: Design = {
       {
         part: 'Payments',
         service:
-          'An external payment provider called from checkout, with idempotency keys and at most 300 calls in flight, a fixed share per checkout task',
+          'An external payment provider called from checkout, with idempotency keys and at most 300 calls in flight, a fixed share per checkout task; the sweeper’s captures and voids have their own limit of 20 in flight',
         why: 'Authorize, capture and void are separate calls, which lets the conditional write sit between them. The cap leaves the rest of the store its share of the provider’s rate limit.',
         watch:
           'Custom metrics at checkout: authorization latency and error rate, pay calls ending in a server error, calls refused by the cap. From the probe: oldest reservation paid and not captured, oldest authorization waiting to be voided.',
@@ -1301,7 +1301,7 @@ export const flashSale: Design = {
         part: 'Hold sweeper and rebuild',
         service:
           'Amazon EventBridge Scheduler and AWS Lambda; a small probe task on Amazon ECS that publishes the liveness metrics',
-        why: 'One run a minute per sale: complete unwritten holds, expire and release, capture what was left uncaptured, void attempts that did not pay, compare the counter with the table, and compare reservations captured more than 2 minutes ago with orders, writing any order that is missing and marking cancelled the order of a cancelled reservation. For that comparison it reads every reservation of the sale, about 19,000 items and 10 MB, and looks up their orders by reservation id, a small read on the orders database once a minute. When stock is zero and no reservation is open, it sets the sold-out mark that the room publishes. The rebuild is the same function, started when the armed mark is missing, by an alarm or by hand; the same function switches the hold extension on and off for the payments alarm. The probe is separate from the room and the sweeper, so a worker that stops shows as a growing value and not as silence.',
+        why: 'One run a minute per sale: complete unwritten holds, expire and release, capture what was left uncaptured, void attempts that did not pay, compare the counter with the table, and compare reservations captured more than 2 minutes ago with orders, writing any order that is missing and marking cancelled the order of a cancelled reservation. For that comparison it reads every reservation of the sale, about 19,000 items and 10 MB, and looks up their orders by reservation id, a small read on the orders database once a minute at this size; a larger sale would compare only the reservations changed since the last run. When stock is zero and no reservation is open, it sets the sold-out mark that the room publishes. The rebuild is the same function, started when the armed mark is missing, by an alarm or by hand; the same function switches the hold extension on and off for the payments alarm. The probe is separate from the room and the sweeper, so a worker that stops shows as a growing value and not as silence.',
         watch:
           'Lambda Errors and Duration; stock drift and the count of captured reservations whose order is missing or not marked cancelled when it should be, published by the sweeper, with 3 minutes in a row of missing data paging the on-call; from the probe: oldest reservation still reserved, or ended and not released, past its deadline, oldest unwritten hold, age of the status object.',
       },
@@ -1326,7 +1326,7 @@ export const flashSale: Design = {
       'A global secondary index is eventually consistent, so the rebuild reads the table itself with consistent reads; the indexes are only used to find work and to list a buyer’s reservations, and every write they lead to is conditional.',
       'DynamoDB Streams keeps records for 24 hours. With the default settings a bad record is retried until it expires, which can block a shard for a day, so the writer has a maximum record age of 3 minutes and an on-failure destination. The message Lambda sends to an SQS destination describes the batch and does not contain its records.',
       'EventBridge Scheduler runs at most once a minute and starts each run somewhere inside its minute, not on the second, which sets the pace of the sweeper: a unit returns 6 to 7 minutes after it was reserved, or 8 at worst when two runs land almost two minutes apart. Every "next run" of the sweeper in this design can stretch by up to a minute in the same way, and the alarm thresholds leave room for it.',
-      'A sweep of a few thousand reservations takes seconds, far below the timeout of a Lambda function.',
+      'A sweep of up to about 19,000 reservations, 10 MB and about 2,500 read units with consistent reads, takes seconds, far below the timeout of a Lambda function.',
       'A DynamoDB stream is read one batch per shard at a time unless a parallelization factor is set, which is what bounds the order writer.',
     ],
   },
@@ -1371,7 +1371,7 @@ export const flashSale: Design = {
       metric:
         'Custom: stock drift not zero for 2 checks in a row (about 2 minutes, 3 at worst), counted by the sweeper on the sale record and published as one value; no data for 3 one-minute periods in a row pages the on-call and starts no rebuild',
       meaning:
-        'The counter and the reservations disagree beyond what in-flight calls explain. The sweeper counts the checks itself, so a minute with no run does not break the count, and one empty minute does not page: two runs can be almost two minutes apart. Three empty minutes mean the sweeper is not checking, which a rebuild by the same function would not fix, so that case goes to the on-call. A drift that is not zero on two checks starts the rebuild. The second check comes at most 3 minutes after the drift began, even when two runs land almost two minutes apart, which leaves two minutes of the 5-minute target for the alarm to act and for a rebuild that takes well under a minute. More units in the table than the stock does not wait for this: the sweeper pauses the sale at once.',
+        'The counter and the reservations disagree beyond what in-flight calls explain. The sweeper counts the checks itself, so a minute with no run does not break the count, and one empty minute does not page: two runs can be almost two minutes apart. Three empty minutes mean the sweeper is not checking, which a rebuild by the same function would not fix, so that case goes to the on-call. A drift that is not zero on two checks starts the rebuild. The second check comes at most 3 minutes after the drift began, even when two runs land almost two minutes apart, which leaves two minutes of the 5-minute target for the alarm to act and for a rebuild that takes well under a minute. More units in the table than the stock does not wait for this: the sweeper pauses the sale in the run that sees it.',
     },
     {
       name: 'Reserve slow',
@@ -1384,7 +1384,7 @@ export const flashSale: Design = {
       metric:
         'HTTPCode_Target_5XX_Count above 0.05% of the RequestCount of the reserve target group for 1 minute, or HTTPCode_ELB_5XX_Count of the load balancer above 12 in 1 minute; missing data is not breaching on either',
       meaning:
-        'Half the error rate the reserve target allows; 12 is that same half for the first wave, where 0.05% of its about 25,000 reserve calls is 12.5. Later waves have fewer calls, so there 12 errors are a larger share of them; the ratio covers those waves while tasks answer. Usually the counter store failing over, or the table throttling. The load balancer count has no target group dimension and cannot be divided by the requests of one route, so it has its own absolute threshold: an error it generates for any route counts, which errs on the side of firing, and without it dead checkout tasks would show no errors at all. With no reserve calls there is no ratio, and the load balancer reports its count only when it is not zero, so no data means no errors on both. It also fires during a pause, on purpose.',
+        'Half the error rate the reserve target allows; 12 is that same half for the first wave, where 0.05% of its about 25,000 reserve calls is 12.5. The wave of returned units has about as many calls and the waves after it far fewer, so there 12 errors are a larger share of them; the ratio covers those waves while tasks answer. Usually the counter store failing over, or the table throttling. The load balancer count has no target group dimension and cannot be divided by the requests of one route, so it has its own absolute threshold: an error it generates for any route counts, which errs on the side of firing, and without it dead checkout tasks would show no errors at all. With no reserve calls there is no ratio, and the load balancer reports its count only when it is not zero, so no data means no errors on both. It also fires during a pause, on purpose.',
     },
     {
       name: 'Line stopped',
@@ -1465,7 +1465,7 @@ export const flashSale: Design = {
   evolution: {
     mvp: 'One database and no in-memory store. Stock is a row decremented with a conditional update, the reservation is a row with a deadline in the same transaction, and a job every minute expires unpaid rows. A rate limit at the edge is the only protection. This holds for sales of a few hundred units and a few thousand buyers, a few hundred reserves a second. The first thing to add is the waiting room, because it is what keeps a larger crowd from reaching the database at all.',
     atScale: [
-      'At 10x buyers, 10 million in line, the edge takes 2 million polls a second, which is only a quota. The room store grows to about 2 GB and joins to 200,000 a second, so tickets are split across shards by account.',
+      'At 10x buyers, 10 million in line, the edge takes 2 million polls a second, which is only a quota. The room store grows to about 2 GB and joins to 200,000 a second, so tickets are split across shards by account: each shard counts its own early arrivals, the freeze adds them up, and late arrivals take their number from one counter, where a number skipped after a crash is harmless.',
       'At 10x stock, 200,000 units, the admission rate goes to 10,000 a second. The reservations table gets more buckets and warm throughput set ahead, and one counter shard still keeps up.',
       'At 10x stock, payments become the limit: about 123,000 in 5 minutes. The hold gets longer, deadlines are staggered, and a second payment provider takes part of the load.',
       'With many sales at once, each sale keeps its own keys under its own hash tag and sales spread across the shards of the counter store.',
@@ -1480,6 +1480,7 @@ export const flashSale: Design = {
       'A live connection per buyer to push the place in line. Polling a cached object costs the origin nothing; worth it only if the place must move in real time.',
       'An admission rate that adjusts itself from checkout latency. A fixed rate from a rehearsal is predictable in a wave that lasts 25 seconds; worth it for sales that run for hours.',
       'A single-use registry for passes. The limit per buyer in the counter already makes a replay useless.',
+      'Admission that counts live passes: admitting only as many buyers as units available minus passes not yet used. It would track the stock and end the race among admitted buyers, but the place of every admitted buyer who walks away waits 5 minutes for the pass to expire, which slows each wave. Worth it if that race becomes the main complaint.',
       'One stock shared by several regions with synchronous writes. The latency and the failure modes are not worth it for a sale; a share of stock per region is simpler.',
     ],
   },
