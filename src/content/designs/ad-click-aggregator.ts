@@ -59,7 +59,7 @@ export const adClickAggregator: Design = {
     {
       name: 'Hour and day rows',
       description:
-        'Same partition key, sort key h#2026-11-23T12 or d#2026-11-23, the same counts and maps, exact = true, runAt and an expiry of 90 days or 3 years. Written only by the batch job. About 1.5 KB and 2.5 KB on average, 2 and 3 write units.',
+        'Same partition key, sort key h#2026-11-23T12 or d#2026-11-23, the same counts and maps, exact = true, runAt and an expiry of 90 days or 3 years. Hours and days are UTC; a client that wants a day in another time zone sums hour rows. Written only by the batch job. About 1.5 KB and 2.5 KB on average, 2 and 3 write units.',
     },
     {
       name: 'Progress row',
@@ -93,7 +93,7 @@ export const adClickAggregator: Design = {
       method: 'GET',
       path: '/v1/ads/{adId}/clicks?from=&to=&granularity=minute|hour|day&groupBy=country|device',
       description:
-        'The advertiser comes from its session token and is part of the key read, so no other advertiser’s ad can be named. Returns one row per minute, hour or day with clicks and the chosen breakdown, an exact flag per row, closedThrough (minutes after it may still be missing on-time clicks) and exactThrough. Read only, so a retry is harmless.',
+        'The advertiser comes from its session token and is part of the key read, so no other advertiser’s ad can be named. Returns one row per minute, hour or day with clicks and the chosen breakdown, an exact flag per row, closedThrough (minutes after it may still be missing on-time clicks) and exactThrough. A range over the limit of its granularity gets a 400, a missing or invalid session token a 401, and an ad the advertiser does not own an empty 200, the same as an ad with no clicks, because its key has no rows. Read only, so a retry is harmless.',
     },
     {
       method: 'GET',
@@ -247,7 +247,7 @@ export const adClickAggregator: Design = {
         narration:
           'The ad link is /c/ followed by a token the ad server signed when it showed the ad: the click id, the ad, the campaign, the advertiser, the destination and issuedAt. The click service checks the HMAC with a key it holds in memory, reads the destination from the token and answers 302 with Cache-Control: no-store. It reads no store and calls nothing before it answers. A token that fails the check gets a 404, so the service cannot be used to send people to an address of someone else’s choosing.',
         tradeoff:
-          'Putting the destination in the signed token removes every lookup from the redirect, which is why it stays at about 8 ms. The cost is a longer link and a destination fixed when the ad was shown: an advertiser who changes the landing page sends new clicks there only on ads shown after the change, at most an hour of old tokens later.',
+          'Putting the destination in the signed token removes every lookup from the redirect, which is why it stays at about 8 ms. The cost is a longer link and a destination fixed when the ad was shown: an advertiser who changes the landing page sends new clicks there only on ads shown after the change. Old tokens keep the old destination for as long as they are clicked, and stop being billable after an hour.',
         nodes: ['user', 'click', 'site'],
         travel: [
           ['user', 'click'],
@@ -310,7 +310,7 @@ export const adClickAggregator: Design = {
         narration:
           'Each counted click adds 1 to two counter keys, its ad and its campaign, in the one-minute window of its clickedAt, with the country and the device. The watermark is computed per partition, 10 seconds behind the newest clickedAt read from it, and the job uses the lowest of them; a partition with no records for 60 seconds is marked idle and stops holding it back. When it passes the end of a minute, that minute’s windows fire with their full counts. A click that arrives later but within 5 minutes of allowed lateness is added to its own minute and the window fires again with the new total.',
         tradeoff:
-          'Event time puts a click in the minute it happened, the same minute the batch job will use. A record reaches the log at most about 2 minutes after its clickedAt or not at all, because of the producer’s 120-second limit, so 5 minutes of lateness covers every record that is logged; the cost is that window state stays 5 minutes longer. A record later than that is dropped from the live count, published as LateClicksDropped, and counted by the batch job.',
+          'Event time puts a click in the minute it happened, the same minute the batch job will use. A record reaches the log at most about 2 minutes after its clickedAt or not at all, because of the producer’s 120-second limit, so 5 minutes of lateness covers every logged record while the job keeps reading every partition; the cost is that window state stays 5 minutes longer. A record later than that, which takes a wrong clock or a partition the job could not read for minutes, is dropped from the live count, published as LateClicksDropped, and counted by the batch job.',
         nodes: ['job'],
         travel: [],
         short: 'Windows',
@@ -443,7 +443,7 @@ export const adClickAggregator: Design = {
       {
         title: 'Every hour, the batch makes the hour exact',
         narration:
-          'At minute 20 of every hour a schedule starts the batch job. It reads exactThrough and takes the next hour, T to T+60. It checks that each partition’s offset ranges chain from before T−60 to past T+65, reads those records, keeps the first billable copy of each click id with the same rules as the stream, counts by clickedAt, and stores the counts. Then it writes the exact hour rows, compares the 1,000 largest ads with the sum of their minute rows once the lowest closedThrough is at or past T+65 (otherwise the next run measures it), and moves exactThrough to T+60 with a compare-and-set. Last, if the oldest day that ended at least an hour before exactThrough has no day rows yet, it writes them and moves daysThrough forward by one day, so the 01:20 run writes the day that ended at midnight.',
+          'At minute 20 of every hour a schedule starts the batch job. It reads exactThrough and takes the next hour, T to T+60. It checks that each partition’s offset ranges chain from before T−60 to past T+65, reads those records, keeps the first billable copy of each click id with the same rules as the stream, counts by clickedAt, and stores the counts. Then it writes the exact hour rows, compares the 1,000 largest ads with the sum of their minute rows once the lowest closedThrough is at or past T+65 (otherwise the next run measures it), and moves exactThrough to T+60 with a compare-and-set. Last, if the oldest day that ended at least an hour before exactThrough has no day rows yet, it writes them and moves daysThrough forward by one day, so the 01:20 run writes the day that ended at midnight UTC.',
         tradeoff:
           'A second path means a second implementation of the rules, which is why both use one library and every rule reads only fields stored in the event. In exchange the hour and day counts that are billed come from the raw clicks and can be recomputed after any bug, the difference between the two paths is measured every hour, and each row type has one owner: minutes the stream, hours and days the batch.',
         nodes: ['archive', 'batch', 'table'],
@@ -626,7 +626,7 @@ export const adClickAggregator: Design = {
           from: 'job',
           to: 'job',
           label: 'a record more than 5 min behind the watermark → LateClicksDropped',
-          note: 'A logged record is at most about 2 minutes late, so this happens only if a click task’s clock is wrong. Such a record goes to a side output that is only counted.',
+          note: 'A logged record is at most about 2 minutes late, so this happens only if a click task’s clock is wrong or the job could not read a partition for minutes. Such a record goes to a side output that is only counted.',
         },
         {
           from: 'batch',
@@ -838,7 +838,7 @@ export const adClickAggregator: Design = {
           from: 'job',
           to: 's3',
           label: 'write counts/hour=12/run=<runAt>/, then the pointer counts/hour=12/_CURRENT',
-          note: 'Under a prefix no other run uses. The pointer names this run, and is what the day step reads.',
+          note: 'Under a prefix no other run uses. The pointer names this run and is what the day step reads. It is replaced only by a newer run: the put is conditional on the version the run read (If-Match on its ETag, If-None-Match when there is none), and a refused put is read again and retried only if this run is still the newer, so a scheduled run and a backfill of the same hour cannot leave it on the older one.',
         },
         {
           from: 'job',
@@ -857,7 +857,7 @@ export const adClickAggregator: Design = {
           from: 'job',
           to: 'table',
           label: 'UpdateItem progress/exact SET exactThrough = 13:00 IF exactThrough = 12:00',
-          note: 'A compare-and-set on the value read at the start, so a second run that did the same hour finds it moved and stops. Last, if the oldest day that ended at least an hour before exactThrough is still past daysThrough, normally in the 01:20 run, the run writes that day’s rows from its 24 pointers and moves daysThrough one day by the same compare-and-set. One day per run, so a day missed by a failed run is written by the next.',
+          note: 'A compare-and-set on the value read at the start, so a second run that did the same hour finds it moved and stops. Last, if the oldest day that ended at least an hour before exactThrough is still past daysThrough, normally in the 01:20 run, the run writes that day’s rows from its 24 pointers and moves daysThrough one day by the same compare-and-set. The hour is margin, not a correctness need: the day’s 24 hours are already exact when exactThrough reaches its end, and waiting one more run costs only an hour of DaysLagHours. One day per run, so a day missed by a failed run is written by the next.',
         },
       ],
     },
@@ -998,7 +998,7 @@ export const adClickAggregator: Design = {
         },
       ],
       choice:
-        'clickedAt. Watermarks are per partition, 10 seconds behind the newest clickedAt, and the job uses the lowest. A logged record is at most about 2 minutes after its clickedAt, so 5 minutes of allowed lateness puts every one of them in its own minute, and a replay that reads partitions at different speeds cannot change that, because the watermark the job uses is never ahead of the partition a record is read from, whose disorder the 2 minutes bound. The one exception is a partition marked idle after 60 seconds without records; what it delivers when it returns is at most about 2 minutes old, still inside the lateness. A record later than that is counted as LateClicksDropped and left to the batch.',
+        'clickedAt. Watermarks are per partition, 10 seconds behind the newest clickedAt, and the job uses the lowest. A logged record is at most about 2 minutes after its clickedAt, so 5 minutes of allowed lateness puts every one of them in its own minute, and a replay that reads partitions at different speeds cannot change that, because the watermark the job uses is never ahead of the partition a record is read from, whose disorder the 2 minutes bound. The one exception is a partition marked idle after 60 seconds without records; what it delivers when it returns is at most about 2 minutes old, still inside the lateness, when it was idle because nothing was appended. If only the job was cut off from it for several minutes, its backlog can be past the lateness. A record later than the lateness is counted as LateClicksDropped and left to the batch.',
     },
     {
       question: 'How do we get an exactly-once effect when the job crashes and replays?',
@@ -1180,7 +1180,7 @@ export const adClickAggregator: Design = {
     ],
     assumes: [
       'The log keeps an acknowledged record while one in-sync replica survives, and never elects a replica that was out of sync.',
-      'The clocks of the click tasks agree with each other and with the brokers within a second.',
+      'The clocks of the click tasks agree with each other and with the brokers within a second, and the ad server’s clock, which sets issuedAt, agrees with them within a few seconds: issuedAt decides the billable hour and, with 10 minutes of margin, when dedup forgets an id.',
       'The ad server signs a fresh click id for each ad it shows and keeps its signing keys secret.',
       'The stream service restores every task from the same completed checkpoint and reads on from the offsets stored in it.',
       'The table applies a conditional write to one item atomically and keeps an acknowledged write.',
@@ -1197,7 +1197,7 @@ export const adClickAggregator: Design = {
       'Exact minute rows. They stay provisional unless a backfill rewrites them, so the minutes of an hour can sum to less than its exact row.',
       'A count of on-time clicks by a fixed time. A minute is normally written about 30 seconds after it ends and can still grow for 5 minutes; during a restart of the stream job it is up to about 155 seconds late.',
       'An exact hour by a fixed time. If the archive is behind or runs fail, the hour waits, and a page goes out when exactThrough is 170 minutes old. An hour whose files are lost after the log expired is exact only for the files that exist, with the gap recorded.',
-      'That an advertiser who changes a landing page sends every new click there: tokens shown before the change keep the old destination for up to an hour.',
+      'That an advertiser who changes a landing page sends every new click there: a token shown before the change keeps redirecting to the old destination for as long as it is clicked. Only billed clicks are bounded: after an hour the old tokens are no longer billable.',
       'Grouping by country and device at once, or any query outside the fixed menu.',
       'That a backfill removes a row under a key no record carries. Only a bug that invents keys writes one, and a person deletes it.',
       'That a user whose connection went through the load balancer node of a lost zone is redirected. The connection breaks, and the user taps again with the same click id.',
@@ -1304,7 +1304,7 @@ export const adClickAggregator: Design = {
   ],
   capacity: {
     assumptions: [
-      'About 300 million people click at least one ad a day, about 6 clicks each: 1.728 billion clicks a day. The peak is 3 times the average.',
+      'About 300 million people click at least one ad a day, 5.76 clicks each on average: 1.728 billion clicks a day. The peak is 3 times the average.',
       'A campaign launch can put one ad at 40% of the peak, 24,000 clicks a second.',
       'An event is about 300 bytes in the log and about 50 bytes in a compressed columnar file. A click id is 16 bytes, and with its timer it takes about 64 bytes of state.',
       'Every billable click adds to 2 counter keys. In a peak minute 200,000 ads and 50,000 campaigns have clicks, in an average minute 100,000 keys in all; 1.2 million keys have clicks in an hour and 1.5 million in a day.',
@@ -1367,7 +1367,7 @@ export const adClickAggregator: Design = {
       {
         label: 'Table throughput',
         value: 'up to 22,000 write units and 7,500 read units a second',
-        math: 'Sink burst 16,000 + batch day rows 2,000/s × 3 units = 22,000, 88% of the 25,000 pre-warmed; the hour rows of a run are 2,000/s × 2 units = 4,000 and are not written at the same time as its day rows. Reads: 300 × 25 = 7,500. The default table quota is 40,000 of each.',
+        math: 'Sink burst 16,000 + batch day rows 2,000/s × 3 units = 22,000, 88% of the 25,000 pre-warmed; the hour rows of a run are 2,000/s × 2 units = 4,000 and are not written at the same time as its day rows. A backfill adds 2,000 of its own. Reads: 300 × 25 = 7,500. The default table quota is 40,000 of each.',
       },
       {
         label: 'Freshness in steady state',
@@ -1409,6 +1409,11 @@ export const adClickAggregator: Design = {
         value: 'about 8.9 TB',
         math: 'Minutes: 144M rows a day × 200 B = 28.8 GB × 30 days = 864 GB. Hours: 28.8M × 1.5 KB = 43.2 GB × 90 = 3.9 TB. Days: 1.5M × 2.5 KB = 3.75 GB × 1,095 = 4.1 TB.',
       },
+      {
+        label: 'Backfill with --minutes',
+        value: 'about 70 minutes of writing per hour of range, at 2,000 write units a second',
+        math: 'Minute rows: 100,000 keys × 60 = 6M per hour of range at 1 unit each, 6M ÷ 2,000 = 50 minutes. Hour rows: 1.2M × 2 units ÷ 2,000 = 20 minutes. A day of range is 144M minute rows and 28.8M hour rows, about 28 hours, plus its day rows, 1.5M × 3 units ÷ 2,000 ≈ 38 minutes. The backfill holds itself to 2,000 units a second, so with the sink burst and a scheduled run’s day rows the table sees 16,000 + 6,000 + 2,000 = 24,000, 96% of the 25,000 pre-warmed. A long range is run in parts, each inside the 12-hour limit of a job run, or after the warm throughput and the backfill’s rate are raised.',
+      },
     ],
     implications: [
       'The redirect and the counting share nothing but the producer’s buffer: separate load balancers, separate services, and a log between them. That is what lets the redirect objective ignore every component behind the log.',
@@ -1445,7 +1450,7 @@ export const adClickAggregator: Design = {
         part: 'Stream job',
         service:
           'Amazon Managed Service for Apache Flink: one application, parallelism 16 at 1 per KPU, 17 KPUs, checkpoints every 60 seconds',
-        why: 'Filtering, dedup, the grouping, the windows and the sink are one job. Watermarks are per Kafka partition with 10 seconds of out-of-orderness and 60 seconds of idleness; the job sets its watermark interval to 1 second in its code (ExecutionConfig.setAutoWatermarkInterval), so watermarks, and the grouping flush before each one, come once a second; windows allow 5 minutes of lateness with a side output that is counted. State is in RocksDB on each task’s disk, and the service restarts the job from the newest checkpoint after a failure.',
+        why: 'Filtering, dedup, the grouping, the windows and the sink are one job. Watermarks are per Kafka partition with 10 seconds of out-of-orderness and 60 seconds of idleness; the job sets its watermark interval to 1 second in its code (ExecutionConfig.setAutoWatermarkInterval), so watermarks, and the grouping flush before each one, come once a second; windows allow 5 minutes of lateness with a side output that is counted. State is in RocksDB on each task’s disk and checkpoints are incremental, so each one uploads the state files that changed since the last, not the whole 16 GB, and the service restarts the job from the newest checkpoint after a failure.',
         watch:
           'restartingTime and failingTime (downtime before Flink 2.2), numberOfFailedCheckpoints, lastCheckpointDuration, lastCheckpointSize, commitsSucceeded, cpuUtilization, heapMemoryUtilization and currentOutputWatermark. Custom: DuplicateClicks, FilteredClicks, LateClicksDropped, SinkRowsSkipped and records per task.',
       },
@@ -1506,7 +1511,7 @@ export const adClickAggregator: Design = {
     limits: [
       'An ECS container’s stop timeout defaults to 30 seconds and is at most 120 seconds; after it the container is killed. An ALB waits the deregistration delay, 300 seconds by default, for in-flight requests to a deregistering target, and a target that closes the connection before then gives the client a 5xx.',
       'In an ECS deployment the maximum percent counts running, pending and stopping tasks, and the minimum healthy percent is rounded up.',
-      'A Kafka producer’s delivery.timeout.ms bounds the time to report success or failure after send returns, 2 minutes by default; buffer.memory caps the bytes waiting to be sent; when the buffer is full send blocks for up to max.block.ms, which this design sets to 0. linger.ms defaults to 5.',
+      'A Kafka producer’s delivery.timeout.ms bounds the time to report success or failure after send returns, 2 minutes by default; buffer.memory caps the bytes waiting to be sent; when the buffer is full send blocks for up to max.block.ms, which this design sets to 0. linger.ms defaults to 5 since Kafka 4.0, and to 0 before it.',
       'A Kafka producer with idempotence does not write a record twice when it retries inside one session; a new request after a lost answer is a new record.',
       'MSK’s default configuration for three zones sets replication factor 3 and min.insync.replicas 2, and on a cluster without tiered storage sets unclean.leader.election.enable to true, which this design turns off. With acks=all a produce is refused when fewer than min.insync.replicas are in sync.',
       'MSK reports MaxOffsetLag per consumer group and topic, in records, and only while the group is stable or empty and has committed an offset. EstimatedMaxTimeLag is an estimate of drain time, not an age.',
@@ -1514,9 +1519,9 @@ export const adClickAggregator: Design = {
       'Flink’s Kafka source can generate watermarks per partition and merge them by taking the minimum, and an idle partition can be marked so it does not hold the watermark. Allowed lateness is 0 by default; a late element inside it fires an event-time window again, and after it the window’s state is removed and late data can only go to a side output.',
       'The Flink Kafka source recovers from the offsets in its checkpoint and commits them to the brokers only when a checkpoint completes, so commitsSucceeded rising is the sign that checkpoints still complete, though a commit the brokers refuse stops it too. The service publishes numberOfFailedCheckpoints, lastCheckpointDuration and lastCheckpointSize but no count of completed checkpoints. Its checkpoint timeout is 60 minutes with one checkpoint at a time, neither modifiable, and Apache Flink by default tolerates no failed checkpoint before it fails the job over.',
       'A new on-demand DynamoDB table sustains 4,000 writes and 12,000 reads a second and accommodates double its previous peak; warm throughput can be raised ahead of a peak and not lowered again. The default table quota is 40,000 read and 40,000 write units a second. A partition takes 1,000 write and 3,000 read units a second.',
-      'A DynamoDB item is at most 400 KB, a Query returns at most 1 MB per page, and a conditional write that fails still uses write units. PutItem with ReturnValues ALL_OLD returns the old item without using read units. TTL deletes expired items within a few days, so the API filters by time and never relies on the deletion.',
+      'A DynamoDB item is at most 400 KB, a Query returns at most 1 MB per page, and a conditional write that fails still uses write units. TTL deletes expired items within a few days, so the API filters by time and never relies on the deletion.',
       'ThrottledRequests has a data point only in a minute with a throttled request; alarms on DynamoDB metrics read them with FILL(metric, 0).',
-      'Amazon S3 supports at least 3,500 writes and 11,000 GET or HEAD requests a second per partitioned prefix, and returns a stored object to any listing that starts after the write was acknowledged.',
+      'Amazon S3 supports at least 3,500 writes and 11,000 GET or HEAD requests a second per partitioned prefix, and returns a stored object to any listing that starts after the write was acknowledged. A PutObject with If-None-Match or If-Match is refused with a 412 when the condition does not hold.',
       'EMR Serverless has a default quota of 16 concurrent vCPUs per account, raised before launch, and a job run times out after 12 hours unless a limit is set. EventBridge Scheduler starts targets with 60-second precision and allows retries to be set to 0.',
       'An AWS WAF rate-based rule counts requests per source address over 1, 2, 5 or 10 minutes, takes a short time to start acting and limits near the number set. WAF attaches to an ALB, not to an NLB.',
       'HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates, HTTPCode_ELB_5XX_Count is reported only in minutes that have one, and RequestCount counts only requests for which a target was chosen. Each service therefore has its own load balancer, and the error ratio below adds the load balancer’s 5xx to both sides.',
@@ -1611,14 +1616,14 @@ export const adClickAggregator: Design = {
       metric:
         'Custom, from the query tasks: ExactLagMinutes above 170, or DaysLagHours above 28, for one 5-minute period; missing data counts as breaching',
       meaning:
-        'Two runs in a row did not complete the next hour: the archive has a gap or is behind, the job fails, or the schedule is not starting it. Normally the value stays under 95 and one missed run brings it to 155. It fires 70 minutes before the 240-minute bound, with one more scheduled run in between. DaysLagHours, now minus daysThrough, normally peaks near 25.8 hours, just before the 01:20 run writes the day that ended at midnight; one missed run moves it to about 27, so above 28 means at least two runs in a row did not write it. Day views then fall back to exact hour rows, so the answer stays right and only costs more reads. It returns to OK when a run moves exactThrough or daysThrough and the query tasks read it, within a few minutes.',
+        'Two runs in a row did not complete the next hour: the archive has a gap or is behind, the job fails, or the schedule is not starting it. Normally the value stays under 95 and one missed run brings it to 155. It fires 70 minutes before the 240-minute bound, with one more scheduled run in between. DaysLagHours, now minus daysThrough, normally peaks near 25.8 hours, just before the 01:20 run writes the day that ended at midnight UTC; one missed run moves it to about 27, so above 28 means at least two runs in a row did not write it. Day views then fall back to exact hour rows, so the answer stays right and only costs more reads. It returns to OK when a run moves exactThrough or daysThrough and the query tasks read it, within a few minutes.',
     },
     {
       name: 'Provisional drift',
       metric:
         'Custom, from the batch job, on the latest hourly value: ProvisionalDriftPercent above 0.05; missing data keeps the current state',
       meaning:
-        'Minute counts were further from the exact ones than late clicks explain: a counting bug in the stream job, skipped rows, or clicks later than the lateness from a wrong clock. 0.05% is tighter than the 0.1% of the objective. A ticket, not a page; a run that does not happen is Exact late’s, and an hour whose minutes are not all written yet is measured by the next run instead. It returns to OK with the next reconciled hour if it is back in range.',
+        'Minute counts were further from the exact ones than late clicks explain: a counting bug in the stream job, skipped rows, or clicks later than the lateness, from a wrong clock or a partition the job could not read for minutes. 0.05% is tighter than the 0.1% of the objective. A ticket, not a page; a run that does not happen is Exact late’s, and an hour whose minutes are not all written yet is measured by the next run instead. It returns to OK with the next reconciled hour if it is back in range.',
     },
     {
       name: 'Sink rows skipped',
@@ -1638,7 +1643,7 @@ export const adClickAggregator: Design = {
   evolution: {
     mvp: 'One click service, a small log, a stream job with parallelism 2 that dedups and writes minute rows per ad, and a query API over them. From the first day: the signed token with the click id, the log partitioned by click id, clickedAt as the clock, full-count rows under a condition, and the archive, because raw clicks that were not kept cannot be recounted later. Left out at first: campaign keys, the grouping before the shuffle, and the hourly batch, which can be written when the first invoice is due and run over the archive from day one.',
     atScale: [
-      'At 10x (600,000 clicks a second at peak) the click tasks become 450 and the log 320 partitions, and the stream job’s parallelism of 160 needs a raised KPU quota; the query API then expects 160 progress rows. Dedup state is 160 GB at a sustained peak, still 1 GB per task.',
+      'At 10x (600,000 clicks a second at peak) the click tasks become 450 and the log 320 partitions, and the stream job’s parallelism of 160 needs a raised KPU quota; the query API then expects 160 progress rows. A new partition count rehashes click ids, so the log is cut over to a new topic at a quiet hour and both paths read the old one to its end. For the 70 minutes after the switch a click id can have a copy in each topic: each path still counts it one time, by id, but the two can pick different copies as the first, the batch by append time, so a click can sit in different minutes on the two paths, and the cutover is noted beside the drift of those hours. Dedup state is 160 GB at a sustained peak, still 1 GB per task.',
       'At 10x the minute boundary writes 2.5 million rows. The sink spreads them over more seconds or the table is pre-warmed past the default 40,000-unit quota, which is raised; the freshness budget pays the difference.',
       'At 10x the batch writes 12 million hour rows an hour. It writes only the rows that changed since the previous run of the same hour, or the hour views read the exact counts straight from the archive’s count files.',
       'At 100x, one Region is too far from most users. Each Region redirects and logs its own clicks; counting stays per Region and the query API sums the Regions for an advertiser.',
