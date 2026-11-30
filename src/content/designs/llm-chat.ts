@@ -417,7 +417,7 @@ export const llmChat: Design = {
         metrics: {
           users: '1M',
           requestsPerSecond: '930',
-          p95Latency: '1.5 s',
+          p95Latency: '2.5 s',
           errorRate: '0.01%',
           custom: [
             { label: 'Paid first token p95', value: '1.5 s' },
@@ -552,8 +552,9 @@ export const llmChat: Design = {
         {
           from: 'worker',
           to: 'tables',
-          label: 'UpdateItem status=generating, deadline=now+20 s IF status=queued',
-          note: 'The claim, which also stores an id the worker made up for this receive. One worker can make this write succeed, so one worker ever generates this turn. If it fails, the worker reads the row: the id of this receive means the reply to an earlier try of the same write was lost and it carries on, and anything else means the turn is taken or final. If the turn is already past its 15-second deadline, the worker writes failed with the reason busy. In every case the queue message is deleted right after: from here the row is the record.',
+          label:
+            'UpdateItem status=generating, deadline=now+20 s IF status=queued AND deadline > now',
+          note: 'The claim, which also stores an id the worker made up for this receive. One worker can make this write succeed, so one worker ever generates this turn. If it fails, the worker reads the row: the id of this receive means the reply to an earlier try of the same write was lost and it carries on, and anything else means the turn is taken or final. If the condition failed because the turn is still queued but past its 15-second deadline, the worker writes it as failed with the reason busy, conditional on that status and deadline, and calls no model. In every case the queue message is deleted right after: from here the row is the record.',
         },
         {
           from: 'worker',
