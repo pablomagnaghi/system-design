@@ -6,7 +6,7 @@ export const fileSync: Design = {
   summary:
     'Keep a folder in sync across every device a user owns: upload only the chunks of a file that changed, store each chunk once per namespace, commit with one conditional write against the version the device started from, and drive every device from an ordered change log and a cursor, so that two edits of the same file end as two files and a deleted chunk is never one that a commit still needs.',
   difficulty: 'Hard',
-  minutes: 14,
+  minutes: 16,
   requirements: {
     functional: [
       'Users upload and download files of up to 50 GB. An edit uploads only the chunks that changed, and an upload that is interrupted resumes where it stopped.',
@@ -88,7 +88,7 @@ export const fileSync: Design = {
       method: 'POST',
       path: '/namespaces/{id}/uploads',
       description:
-        'Body: uploadId (chosen by the client, the idempotency key), path, baseVersion, size and the first 90 chunks as hash and size. One transaction stores the upload and adds a reference to every chunk listed. Answers 201 with the chunks that storage does not have yet, each with an upload URL valid for 1 hour. A repeat with the same uploadId returns the same answer and takes no reference twice. 409 if the file is no longer at baseVersion, 413 if the size difference does not fit the quota; both are early checks, and the commit decides.',
+        'Body: uploadId (chosen by the client, the idempotency key), path, baseVersion, size and the first 90 chunks as hash and size. One transaction stores the upload and adds a reference to every chunk listed. Answers 201 with the chunks that storage does not have yet, each with an upload URL valid for 1 hour. A repeat with the same uploadId returns the same answer and takes no reference twice, and one that names a different path, base, size or chunk list is answered 422. 409 if the file is no longer at baseVersion, 413 if the size difference does not fit the quota; both are early checks, and the commit decides.',
     },
     {
       method: 'PUT',
@@ -137,6 +137,12 @@ export const fileSync: Design = {
       path: '/namespaces/{id}/files/{path}/versions/{v}',
       description:
         'The chunk list of a version in pages, and one signed download policy that covers every chunk of the namespace for 1 hour. Without {v}, the kept versions of the file. With verify={hash}, the API looks for that chunk in storage itself and counts a confirmed miss. 404 once a version has been released.',
+    },
+    {
+      method: 'POST',
+      path: '/namespaces',
+      description:
+        'Creates an empty shared folder. Body: a name and a namespace id chosen by the client, random and the idempotency key. One transaction writes the namespace with seq 0 and the caller’s account as the one that pays for its bytes, on the condition that the id is not taken, writes the caller’s member row as owner, adds the namespace to the caller’s list and appends a mount entry to the log of the caller’s personal namespace. A repeat by the same caller returns the same namespace; 409 if the id belongs to someone else.',
     },
     {
       method: 'PUT',
@@ -256,7 +262,7 @@ export const fileSync: Design = {
       {
         title: 'Chunk and hash on the device',
         narration:
-          'The client notices that a 12 MB spreadsheet changed. It cuts the file where a rolling hash of the content says so, into chunks of about 4 MB, none under 1 MB or over 8 MB, and names each chunk by its SHA-256. Two of the three chunks have the same hash as in the version the client already has.',
+          'The client notices that a 12 MB spreadsheet changed. It cuts the file where a rolling hash of the content says so, into chunks of about 4 MB, none over 8 MB and none under 1 MB except the last chunk of a file, so a small file is one small chunk, and names each chunk by its SHA-256. Two of the three chunks have the same hash as in the version the client already has.',
         tradeoff:
           'Uploading the whole file on every save is simple, but a one-line change to a large file would cost the full upload. Chunking costs client CPU and a chunk list per version, and in exchange only changed chunks travel and an upload can resume chunk by chunk. Cutting by content and not at fixed offsets costs more CPU still, and keeps the chunks after an insertion unchanged.',
         nodes: ['client'],
@@ -375,7 +381,7 @@ export const fileSync: Design = {
       {
         title: 'Every device polls for news',
         narration:
-          'With no way to hear about changes, every online device asks the Sync API every 5 seconds whether each namespace it follows has moved; the diagram draws these polls on the arrow from the client. 10 million devices follow 12 million namespaces, so 2.4 million polls a second reach the API and the metadata database, and nearly all of them answer "nothing new". Commits slow down and some time out.',
+          'With no way to hear about changes, every online device asks the Sync API every 5 seconds whether each namespace it follows has moved; the diagram draws these polls on the arrow from the client. 10 million devices hold 12 million subscriptions, so 2.4 million polls a second reach the API and the metadata database, and nearly all of them answer "nothing new". Commits slow down and some time out.',
         tradeoff:
           'Polling less often cuts the load and makes sync feel slow: at one poll a minute the load is still 200,000 a second and a change takes up to a minute to show. The work is spent on devices that have nothing to fetch, which calls for a way to tell a device only when its namespace has changed.',
         nodes: ['device', 'client', 'api', 'metadata'],
@@ -603,7 +609,7 @@ export const fileSync: Design = {
       title: 'A second device learns of the change and downloads one chunk',
       kind: 'async',
       summary:
-        'Ana’s phone is online with a socket open. It gets a hint two seconds after the commit, reads the log from its cursor and downloads the one chunk it does not have.',
+        'Ana’s phone is online with a socket open. It gets a hint about a second after the commit, reads the log from its cursor and downloads the one chunk it does not have.',
       runsOn:
         'ElastiCache for Valkey → Notifier on ECS Fargate → Sync API → Amazon DynamoDB → Amazon CloudFront → Amazon S3',
       participants: [
@@ -645,7 +651,7 @@ export const fileSync: Design = {
           from: 'api',
           to: 'phone',
           label: '200 [{seq: 4813, path, version: 8, kind: put, upload: u-91}]',
-          note: 'The API also records that this entry was read through a hint, 2 seconds after its commit time. That number is the sync objective.',
+          note: 'The API also records that this entry was read through a hint, 1 second after its commit time. That number is the sync objective.',
           style: 'reply',
         },
         {
@@ -1085,7 +1091,7 @@ export const fileSync: Design = {
         },
       ],
       choice:
-        'Content-defined chunks: a rolling hash over a sliding window cuts where its low bits are zero, with a target of 4 MB, a minimum of 1 MB and a maximum of 8 MB. Each chunk is named by its SHA-256, and a version is an ordered list of those names. A 50 GB file is about 12,500 chunks, sent to the API in 139 parts of 90. Clients pay a little CPU, and both bandwidth and storage drop for the common case of a small edit to a large file.',
+        'Content-defined chunks: a rolling hash over a sliding window cuts where its low bits are zero, with a target of 4 MB, a minimum of 1 MB that only the last chunk of a file can go under, and a maximum of 8 MB. Each chunk is named by its SHA-256, and a version is an ordered list of those names. A 50 GB file is about 12,500 chunks, sent to the API in 139 parts of 90. Clients pay a little CPU, and both bandwidth and storage drop for the common case of a small edit to a large file.',
     },
     {
       question: 'Where does deduplication stop, and what does it leak?',
@@ -1315,7 +1321,7 @@ export const fileSync: Design = {
         },
       ],
       choice:
-        'A namespace with members. Every request carries a short-lived token, and the API reads the member row of the caller before anything else: viewers read, editors commit, the owner manages members. Adding a member is one transaction that also appends a mount entry to the log of that user’s personal namespace, so their devices learn of the folder through the cursor they already follow. Bytes are reached only through signed URLs: an upload URL is for one object key and one SHA-256 for 1 hour, and a download policy covers one namespace prefix for 1 hour. The bucket is private and encrypted at rest, and the CDN reads it with its own identity. A removed member is refused by the API on the next request, and can still fetch chunks whose keys they already know until their policy expires, at most 1 hour later. Their socket also keeps receiving hints for that namespace, a sequence number and no content, until its grant for the notifier expires, also at most 1 hour later. A web application firewall rate-limits by address in front of the API and the notifier, and requests are logged with ids and sizes, never with paths or signed URLs.',
+        'A namespace with members. Every request carries a short-lived token, and the API reads the member row of the caller before anything else: viewers read, editors commit, the owner manages members. Adding a member is one transaction that also appends a mount entry to the log of that user’s personal namespace, so their devices learn of the folder through the cursor they already follow. Bytes are reached only through signed URLs: an upload URL is for one object key and one SHA-256 for 1 hour, and a download policy covers one namespace prefix for 1 hour. The bucket is private and encrypted at rest, and the CDN reads it with its own identity. A removed member is refused by the API on the next request whose read of the member row sees the removal, normally within a second because that read is eventually consistent, and can still fetch chunks whose keys they already know until their policy expires, at most 1 hour later. Their socket also keeps receiving hints for that namespace, a sequence number and no content, until its grant for the notifier expires, also at most 1 hour later. A web application firewall rate-limits by address in front of the API and the notifier, and requests are logged with ids and sizes, never with paths or signed URLs.',
     },
   ],
   wrapUp:
@@ -1488,7 +1494,7 @@ export const fileSync: Design = {
     {
       scenario: 'An owner removes a member while that member’s device is syncing.',
       impact:
-        'The device’s next API request for that namespace is refused. Downloads it had already started can finish, and for up to 1 hour it can fetch other chunks whose keys it already has. Its socket still receives hints for the namespace, numbers with no content, for at most the same hour.',
+        'The device’s API requests for that namespace are refused as soon as the read of its member row sees the removal, normally within a second. Downloads it had already started can finish, and for up to 1 hour it can fetch other chunks whose keys it already has. Its socket still receives hints for the namespace, numbers with no content, for at most the same hour.',
       detection:
         'Nothing to detect: the window is the stated one. Member changes are logged with who made them.',
       recovery:
@@ -1501,7 +1507,7 @@ export const fileSync: Design = {
       '100 million commits a day, with a peak 3 times the average.',
       'An average commit lists 3 chunks and uploads 1 new chunk of about 1 MB. Chunks target 4 MB, and the largest file is 50 GB.',
       '60% of commits replace an earlier version, whose one changed chunk is freed 30 days later. Each commit is downloaded by one other device on average, which is online and gets a hint.',
-      'Rows are under 1 KB: a plain write costs 1 write unit and a write inside a transaction 2; a consistent read of a row or of a short log page is counted as 1 read unit and an eventually consistent read as half.',
+      'Rows are under 1 KB, except a full part of a large file, 90 × 60 bytes or about 5 KB, which costs 6 times as much to write and is rare enough to leave out of the averages: a plain write costs 1 write unit and a write inside a transaction 2; a consistent read of a row or of a short log page is counted as 1 read unit and an eventually consistent read as half.',
       'A Sync API task is planned for 1,000 requests a second and a notifier task for 50,000 sockets. Both are planning figures to confirm with a load test.',
       'A commit transaction takes about 15 ms from reading the sequence number to the write.',
     ],
@@ -1546,7 +1552,7 @@ export const fileSync: Design = {
       {
         label: 'Table reads at peak',
         value: '~120,000 read units a second',
-        math: 'Timer reads 40,000/s × 1.5 (the log query and the member row) = 60,000. Commits 3,500/s × about 14 (5.5 at create: member, file, account and 3 chunk rows; 8.5 at commit: upload, part, 3 chunk rows, sequence, file, account, member) = 49,000. Hint and version reads 7,000/s × 1.5 = 10,500.',
+        math: 'Timer reads 40,000/s × 1.5 (the log query and the member row) = 60,000. Commits 3,500/s × about 14 (5.5 at create: member, file, account and 3 chunk rows; 8.5 at commit: upload, part, 3 chunk rows, sequence, file, account, member) = 49,000. Reads after a hint 3,500/s × 1.5 = 5,250. Version reads 3,500/s × 2.5 (the member row, the version and one part of its chunk list) = 8,750. Total 123,000.',
       },
       {
         label: 'Due index per shard key',
@@ -1560,8 +1566,8 @@ export const fileSync: Design = {
       },
       {
         label: 'Largest file',
-        value: '50 GB: 12,500 chunks, 139 part calls, a commit of about 4 s',
-        math: '50 GB ÷ 4 MB = 12,500. ÷ 90 = 139 parts, each a transaction of 92 writes. The commit checks 12,500 objects, 100 at a time at about 30 ms a round: 125 × 30 ms ≈ 3.8 s. One chunk list in one row would be 12,500 × 60 bytes = 750 KB, over the 400 KB a row can hold.',
+        value: '50 GB: 12,500 chunks, 139 part calls, a storage check of about 4 s at commit',
+        math: '50 GB ÷ 4 MB = 12,500. ÷ 90 = 139 parts, each a transaction of 92 writes. The commit checks 12,500 objects, 100 at a time at about 30 ms a round: 125 × 30 ms ≈ 3.8 s. That is the storage check alone: the commit also reads the 139 parts and the 12,500 chunk rows and sets a stored flag on each chunk it checked, in batches alongside the rounds, and a resume that already marked chunks leaves less of all three. One chunk list in one row would be 12,500 × 60 bytes = 750 KB, over the 400 KB a row can hold.',
       },
       {
         label: 'Notifier',
@@ -1579,7 +1585,7 @@ export const fileSync: Design = {
       'Polling would cost 2.4 million requests a second to deliver 3,500 changes. The hint removes that, and the 5-minute timer that makes hints safe to lose is then the largest load left, 40,000 of 54,000 requests. The timer interval is the dial between cost and the worst delay after a lost hint.',
       'The metadata table peaks at 60,200 write units a second and a new on-demand table starts at 4,000, with a default quota of 40,000. Its quota is raised and all three tables are warmed to their peak before launch. The chunk index, keyed by namespace and hash together, spreads evenly; the metadata table is keyed by namespace, so one namespace is one partition and its limit is what bounds a single folder.',
       'Sync API: 90 tasks, 30 in each of three zones, deployed with a minimum healthy percent of 100 and a maximum of 125, so a deploy never runs below 90. A lost zone leaves 60 tasks at 900 requests each, 90% of the plan, until the container service starts replacements in the other zones.',
-      'Notifier: 300 tasks, deployed 10% at a time with a minimum healthy percent of 100. Each wave closes 30 × 33,333 = 1 million sockets, which reconnect within seconds and trigger no reads. A lost zone moves 3.3 million sockets to the 200 remaining tasks, 50,000 each, exactly the planned limit, which is why the fleet is sized at 300 and not 200.',
+      'Notifier: 300 tasks, deployed 10% at a time with a minimum healthy percent of 100. Each wave closes 30 × 33,333 = 1 million sockets, which reconnect within seconds and trigger no reads. Waves are 5 minutes apart: a tenth of the devices are without hints for about 3 s, so about 0.1 × 3 s ÷ 300 s = 0.1% of the entries of a 5-minute window are read late by timer, a fifth of the 0.5% at which the Sync slow alarm fires. A lost zone moves 3.3 million sockets to the 200 remaining tasks, 50,000 each, exactly the planned limit, which is why the fleet is sized at 300 and not 200.',
       'The collector runs 4 tasks for 700 releases a second, 175 each; with one task lost the other three take 233 each. It can stop for hours with no effect on users: the cost is space, 60 TB for every day it is behind.',
       'Reference counting costs 7 of the 28 write units of a commit and 9 of the 16 of a release, all of them on the chunk index. That is the price of deleting with one conditional write, and it is the first thing to look at when the table bill matters more than the storage bill.',
     ],
@@ -1744,7 +1750,7 @@ export const fileSync: Design = {
       metric:
         'Custom, from the Sync API: entries read for the first time by hint or timer within 10 s of their commit, over all such entries, below 99.5% for 5 minutes; missing data counts as breaching',
       meaning:
-        'Online devices are getting changes late, at half of the misses the 99% target allows. Hints are not being published, not crossing the channel or not reaching sockets; check failed publishes, the channel’s nodes and the notifier’s healthy tasks. The Sync API publishes this about another part, and at 3,500 commits a second it is never legitimately empty, so no data means the API itself is not reporting and fires it a few minutes later.',
+        'Online devices are getting changes late, at half of the misses the 99% target allows. Hints are not being published, not crossing the channel or not reaching sockets; check failed publishes, the channel’s nodes and the notifier’s healthy tasks. The Sync API publishes this about another part, and at over a thousand commits a second on average it is never legitimately empty, so no data means the API itself is not reporting and fires it a few minutes later.',
     },
     {
       name: 'Notifier short of tasks',
@@ -1798,8 +1804,9 @@ export const fileSync: Design = {
   evolution: {
     mvp: 'One Sync API service, the three tables and one bucket. Devices poll each cursor every 30 seconds, which a few hundred thousand devices can afford, so there is no notifier and no hint channel. Downloads come straight from the bucket with presigned URLs, and nothing is collected: every version is kept. Chunking, the upload that takes its references before it commits, the commit against a base version and the log without holes are there from the first version, because they decide what a version is and none of them can be added once files exist without them.',
     atScale: [
-      'At 10x (35,000 commits a second, 100 million devices online), the timer reads are 400,000 a second and the largest cost. The timer goes to 15 minutes, and to keep a lost hint from costing that long, hints are fed from the table’s change stream by a small relay, so a publish that was missed is replayed.',
+      'At 10x (35,000 commits a second, 100 million devices online), the timer reads are 400,000 a second and the largest cost. The timer goes to 15 minutes, which brings them to 133,000. To keep a lost hint from costing that long, a small relay publishes hints from the table’s change stream, at least once and made harmless by the sequence number, since a device ignores a hint at or below its cursor; that repairs a publish lost with an API task or a timeout. The channel and the sockets still deliver at most once, so a device whose socket reconnects, and every device of a notifier task that subscribed again after a channel failover, also reads its cursors once, at a random delay of up to 5 minutes, which keeps today’s bound for those losses at the price of a burst: a lost zone adds 40 million cursor reads over 300 s, another 133,000 a second. The timer bounds what is left.',
       'At 10x, the storage bill dominates everything else: about 146 PB of growth a year. Chunks that are not read for months move to a colder storage class, and chunks under 128 KB, which automatic tiering leaves out, are packed into larger objects.',
+      'At 10x, 100 million sockets need 3,000 notifier tasks at the same 33,000 each, and 120 million channel subscriptions need 30 shards to stay at 4 million a shard. Both grow by adding tasks and shards with no new part, because a hint is published to the channel of one namespace and no task knows of another.',
       'At 10x, the due index takes 1,750 write units a second per shard key, over one partition’s limit, so it goes from 64 shard keys to 256, and the collector from 4 tasks to 40.',
       'At 10x, first syncs of large folders hit the limit of 20 commits a second per namespace. A commit call that carries up to 15 files in one transaction raises it without changing the ordering.',
       'At 100x, one region is too far from most devices and too large to fail at once. Each namespace has a home region that orders its commits and stores its chunks; devices upload to and read from that region, and a second region holds a copy of the tables and the bucket for disaster recovery, not for writes.',
@@ -1809,7 +1816,7 @@ export const fileSync: Design = {
     avoided: [
       'Deduplication across users. It saves the most storage and it leaks which files exist, or needs a proof of possession on every skipped upload. Worth adding, on the server side only, when the same large files in many accounts become a real share of the bill.',
       'Sending the difference inside a chunk. A changed chunk travels whole, up to 8 MB. Worth adding when most edits change a few bytes of large chunks and devices are on slow links.',
-      'Hints that cannot be lost, fed from the table’s change stream. The timer read already bounds the loss at 5 minutes with no extra part. Worth adding when the timer becomes too expensive to keep short.',
+      'Hints republished from the table’s change stream. That repairs a publish lost between the commit and the channel, at least once and harmless by sequence number; it does not make the channel or a socket reliable. The timer read already bounds every loss at 5 minutes with no extra part. Worth adding when the timer becomes too expensive to keep short.',
       'A batch commit of many files in one transaction. One file per commit keeps every failure about one file. Worth adding when first syncs dominate.',
       'Merging conflicting edits on the server. It needs to understand each file format. Worth adding for a format that is most of the conflicts, such as plain text.',
       'A mark and sweep that audits the reference counts. The counts are exact by construction, and the missing-chunk alarm watches the one failure that matters. Worth adding as a periodic check when the collector’s code changes often.',
