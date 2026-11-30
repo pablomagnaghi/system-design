@@ -5,7 +5,7 @@ export const paymentWebhooks: Design = {
   title: 'Payment webhook processor',
   summary:
     'Turn payment provider webhooks into correct order and ledger updates: never lose an acknowledged event, never let one take effect twice, and survive events that arrive late, out of order or not at all.',
-  minutes: 10,
+  minutes: 18,
   difficulty: 'Hard',
   requirements: {
     functional: [
@@ -15,8 +15,8 @@ export const paymentWebhooks: Design = {
       'Find and repair events that were never delivered.',
     ],
     nonFunctional: [
-      'Never lose an acknowledged event: answer 2xx only after the event is durably stored, and keep the raw payload for audit and replay.',
-      'Answer within the provider timeout, a few seconds at most, through bursts of a few thousand events per second.',
+      'Never lose an acknowledged event: answer 2xx only after the event is durably stored, and keep the raw payload for 30 days for audit and replay.',
+      'Answer within the provider timeout, a few seconds at most, through bursts of about 2,000 events per second, 20 times the average of about 100.',
       'Correctness over speed: a payment applied twice or not at all is an incident.',
       'Accept nothing that is not signed by the provider, keep signing secrets out of code, and restrict who can read raw payloads, which carry customer data.',
     ],
@@ -36,7 +36,7 @@ export const paymentWebhooks: Design = {
     {
       name: 'Inbox row',
       description:
-        'One per event id: payload, provider creation time, received at, published at, processed at, status, attempts, last error.',
+        'One per event id: payload, the payment it is about, provider creation time, received at, published at, processed at, status, attempts, last error.',
     },
     {
       name: 'Payment',
@@ -46,6 +46,11 @@ export const paymentWebhooks: Design = {
     {
       name: 'Ledger entry',
       description: 'An immutable record of money moving, in integer minor units.',
+    },
+    {
+      name: 'Outbox row',
+      description:
+        'One per side effect, written in the same transaction as the ledger entry or status change that causes it: receiver, payload, sent at, attempts, flagged.',
     },
   ],
   api: [
@@ -177,19 +182,19 @@ export const paymentWebhooks: Design = {
         nodes: ['provider', 'endpoint'],
         travel: [['provider', 'endpoint']],
         short: 'Push event',
-        metrics: { users: '100K', requestsPerSecond: '100', p95Latency: '400 ms', errorRate: '0%' },
+        metrics: { users: '1M', requestsPerSecond: '100', p95Latency: '400 ms', errorRate: '0%' },
         load: { endpoint: 15, db: 10 },
       },
       {
         title: 'Verify the signature',
         narration:
-          'The endpoint checks the signature against the shared secret and rejects events whose timestamp is too old, which blocks replayed requests.',
+          'The endpoint checks the signature against the shared secret and answers 401 without storing anything when it does not match. It also rejects events whose timestamp is too old, which blocks replayed requests.',
         tradeoff:
           'A tight timestamp tolerance blocks replays but can reject real events when clocks drift, so use the window the provider recommends. Supporting two secrets at once lets the secret rotate without downtime.',
         nodes: ['endpoint'],
         travel: [],
         short: 'Verify',
-        metrics: { users: '100K', requestsPerSecond: '100', p95Latency: '400 ms', errorRate: '0%' },
+        metrics: { users: '1M', requestsPerSecond: '100', p95Latency: '400 ms', errorRate: '0%' },
         load: { endpoint: 18 },
       },
       {
@@ -233,7 +238,7 @@ export const paymentWebhooks: Design = {
       {
         title: 'Duplicates stop at the door',
         narration:
-          'The inbox has a unique constraint on the provider event id. A redelivered event fails the insert and is acknowledged as already received.',
+          'The inbox has a unique constraint on the provider event id. A redelivered event inserts nothing, because the insert skips a row that conflicts, and is acknowledged as already received.',
         tradeoff:
           'Deduplicating at insert is exact and cheap, as long as event ids are kept longer than the provider retry window. Keeping them for weeks costs little and also gives a full audit trail.',
         nodes: ['inbox'],
@@ -245,7 +250,7 @@ export const paymentWebhooks: Design = {
       {
         title: 'Hand off to a work queue',
         narration:
-          'The processor stops polling the inbox. A relay, a small service the diagram does not draw (the arrow from the inbox to the queue is its work), polls the inbox for rows still marked as received, publishes them to a queue that delivers a message again whenever its visibility timeout runs out, which is the retry, and marks them published, an update that only touches rows still marked received. Events that need a fetch from the provider go to a queue of their own with its own consumers, drawn here as one work queue, so a provider slowdown holds back only those. The endpoint itself never publishes. A sweep publishes again any row left published for more than 3 hours, longer than the worst backlog, and restarts that row’s clock, so a message lost on the way cannot strand an event.',
+          'The processor stops polling the inbox. A relay polls the inbox for rows still marked as received and publishes them to a queue. It is a small service the diagram does not draw: the arrow from the inbox to the queue is its work. The queue delivers a message again whenever its visibility timeout runs out, which is the retry. The relay then marks the rows published, an update that only touches rows still marked received. Events that need a fetch from the provider go to a queue of their own with its own consumers, drawn here as one work queue, so a provider slowdown holds back only those. The endpoint itself never publishes. A sweep publishes again any row left published for more than 3 hours, longer than the worst backlog, and restarts that row’s clock, so a message lost on the way cannot strand an event.',
         tradeoff:
           'A managed queue scales and retries for us. Publishing from the endpoint after the insert would be a dual write: a crash between the two would strand an event that was already acknowledged, and the provider would not send it again. The relay closes that gap at the cost of publishing at least once, which the processor makes harmless by checking the inbox status. At low volume, a worker polling the inbox table is simpler and has one less moving part, and it is easy to move to a queue later.',
         nodes: ['inbox', 'queue'],
@@ -257,9 +262,9 @@ export const paymentWebhooks: Design = {
       {
         title: 'Apply the event idempotently',
         narration:
-          'The processor treats the payment as a state machine (pending, paid, refunded) and ignores transitions that would move it backwards. Disputes stay out of that machine: the payment carries a separate dispute status (none, open, won or lost) that also only moves forward, so a dispute needs no order against a refund and a won dispute leaves the payment paid. The check is part of the write: a conditional update on the current status, so two events handled at the same time cannot both pass it. For important events it fetches the current object from the provider’s API, a call the diagram does not draw, instead of trusting the payload.',
+          'The processor treats the payment as a state machine (pending, paid, refunded) and ignores transitions that would move it backwards. Disputes stay out of that machine: the payment carries a separate dispute status (none, open, won or lost) that also only moves forward, so a dispute needs no order against a refund and a won dispute leaves the payment paid. The check is part of the write: a conditional update on the current status, so two events handled at the same time cannot both pass it. For money-changing events it fetches the current object from the provider’s API, a call the diagram does not draw, instead of trusting the payload.',
         tradeoff:
-          'Fetching the latest object costs an API call per event, and in return arrival order stops mattering: a late "succeeded" after a "refunded" cannot undo the refund.',
+          'Fetching the latest object costs up to one API call per money-changing event, and in return arrival order stops mattering: a late "succeeded" after a "refunded" cannot undo the refund.',
         nodes: ['queue', 'processor'],
         travel: [['queue', 'processor']],
         short: 'Apply event',
@@ -275,7 +280,7 @@ export const paymentWebhooks: Design = {
       {
         title: 'One transaction for the money',
         narration:
-          'The payment status, the ledger entry and the inbox row marked as processed are written in a single database transaction. Emails and other side effects go to an outbox and run after the commit.',
+          'The payment status, the ledger entry and the inbox row marked as processed are written in a single database transaction. Emails and other side effects go to an outbox and run after the commit. An outbox row is written only when the write behind it took effect, so a second event for the same money adds no second receipt.',
         tradeoff:
           'One transaction means the ledger can never disagree with the payment state. Moving side effects to an outbox adds a table and a worker, and keeps a crash from sending a receipt for a payment that was rolled back.',
         nodes: ['processor', 'db'],
@@ -456,7 +461,7 @@ export const paymentWebhooks: Design = {
           from: 'proc',
           to: 'db',
           label: 'read inbox row',
-          note: 'Already processed means a duplicate delivery: delete the message and stop.',
+          note: 'Already processed means a duplicate delivery, or an event that an earlier fetch for the same payment already covered: delete the message and stop.',
         },
         {
           from: 'proc',
@@ -474,7 +479,7 @@ export const paymentWebhooks: Design = {
           from: 'proc',
           to: 'db',
           label: 'INSERT ledger, outbox; UPDATE inbox=processed; COMMIT',
-          note: 'The inbox update is conditional on the row not being processed yet, whether it is still received or already published. Ledger entries have a unique key of provider object id plus entry type, where the object is the payment for a charge and the refund itself for a refund. Two partial refunds of one payment are two entries, while a second event or a reconciliation repair for the same money is refused. All of it commits together or not at all.',
+          note: 'Ledger entries have a unique key of provider object id plus entry type, where the object is the payment for a charge and the refund itself for a refund, and the insert skips an entry that is already there. Two partial refunds of one payment are two entries, while a second event or a reconciliation repair for the same money adds nothing. An outbox row is written only for a write that took effect, a ledger insert that added a row or a status update that matched one, so a second event or a repair for the same money adds no second receipt. The inbox update is conditional on the row not being processed yet, whether it is still received or already published. It also covers every other money-changing row of this payment that was received before the fetch began: the fetched object already reflects those events, so their messages later find the row processed and cost no fetch. If the update does not match this event’s own row, another processor already applied it: the transaction rolls back and the message is deleted. All of it commits together or not at all.',
         },
         {
           from: 'proc',
@@ -587,7 +592,7 @@ export const paymentWebhooks: Design = {
           from: 'sched',
           to: 'job',
           label: 'RunTask at 03:00',
-          note: 'An ECS task, not a Lambda: the run takes about 20 minutes and grows with volume, and Lambda stops at 30.',
+          note: 'An ECS task, not a Lambda: the run takes about 20 minutes, about 25 after a sale day, and grows with volume, and Lambda stops at 30.',
           style: 'async',
         },
         {
@@ -628,7 +633,7 @@ export const paymentWebhooks: Design = {
         {
           name: 'Allowed transitions plus fetching the current object',
           pros: 'Order no longer matters; the provider is the source of truth.',
-          cons: 'One API call per important event.',
+          cons: 'Up to one API call per money-changing event.',
         },
       ],
       choice:
@@ -649,7 +654,7 @@ export const paymentWebhooks: Design = {
         },
       ],
       choice:
-        'A transactional outbox. It is the standard way to tie a database change to a message without distributed transactions.',
+        'A transactional outbox. It is the standard way to tie a database change to a message without distributed transactions. A row is written only when the ledger insert or the status change behind it took effect, so two events for the same money give one row and one receipt.',
     },
     {
       question: 'How long do we keep raw events?',
@@ -666,7 +671,7 @@ export const paymentWebhooks: Design = {
         },
       ],
       choice:
-        'Keep them for a fixed window, longer than the provider retry window, with access restricted and a scheduled purge.',
+        'Keep them for 30 days, longer than the provider retry window, with access restricted and a scheduled purge that drops one daily partition.',
     },
     {
       question: 'How do we know a webhook is real, and who can read it?',
@@ -694,14 +699,14 @@ export const paymentWebhooks: Design = {
       question: 'How do we live within the provider’s API rate limit?',
       options: [
         {
-          name: 'Fetch the current object for every event',
-          pros: 'Simplest rule; order never matters.',
+          name: 'Fetch the current object for every money-changing event',
+          pros: 'Simplest rule for the events that matter; order never matters.',
           cons: 'At the sale-day peak it needs 600 calls a second against a limit of 100.',
         },
         {
           name: 'One fetch per payment for all of its waiting events',
-          pros: 'A burst of events for one payment costs one call, and events that change no money skip the fetch.',
-          cons: 'The processor has to group messages by payment before calling.',
+          pros: 'A burst of events for one payment costs one call, so the 600 a second at peak is a ceiling, not the usual load.',
+          cons: 'The inbox row must carry the payment id, and one handler marks rows whose messages it did not receive.',
         },
         {
           name: 'Apply from the payload; fetch only on conflict',
@@ -710,7 +715,7 @@ export const paymentWebhooks: Design = {
         },
       ],
       choice:
-        'One fetch per payment now, with a circuit breaker that pauses the consumers of the fetch queue on repeated 429s. Applying from the payload and fetching only on conflict is the step taken at 10x, when even average traffic needs about 300 fetches a second against 100 allowed and the backlog would never drain.',
+        'One fetch per payment now: after the fetch, the handler marks every waiting money-changing row of that payment processed in its transaction, so their messages cost no call. A circuit breaker pauses the consumers of the fetch queue on repeated 429s. Applying from the payload and fetching only on conflict is the step taken at 10x, when even average traffic needs about 300 fetches a second against 100 allowed and the backlog would never drain.',
     },
     {
       question: 'How should the ledger record money?',
@@ -774,7 +779,7 @@ export const paymentWebhooks: Design = {
       {
         property: 'Side effects',
         promise:
-          'Sent at least once after the commit, made harmless by the outbox row id passed as the idempotency key. A side effect is never sent for a change that rolled back.',
+          'Sent at least once after the commit, made harmless by the outbox row id passed as the idempotency key. One outbox row exists per ledger entry or status change, because it is written only by the transaction in which that write took effect, so two events, or an event and a repair, for the same money give one receipt. A side effect is never sent for a change that rolled back.',
       },
       {
         property: 'Completeness',
@@ -805,9 +810,9 @@ export const paymentWebhooks: Design = {
       impact:
         'The provider sees a failure and sends the event again. The event itself is safe: the row exists, and the relay publishes it whether or not the provider retries.',
       detection:
-        'Nothing to detect for a single event. The duplicate shows up in the count of inserts rejected by the unique constraint, which is a useful baseline of provider retries.',
+        'Nothing to detect for a single event. The duplicate shows up in the count of inserts that skip a row already there, which is a useful baseline of provider retries.',
       recovery:
-        'The redelivery fails the insert and is acknowledged as already received. The system ends with one inbox row and one effect.',
+        'The redelivery inserts nothing and is acknowledged as already received. The system ends with one inbox row and one effect.',
     },
     {
       scenario:
@@ -827,7 +832,7 @@ export const paymentWebhooks: Design = {
       detection:
         'A counter of refused backward transitions, which is normal at a low rate. The daily reconciliation compares ledger totals per payment with the provider and flags any that differ.',
       recovery:
-        'The handler fetches the current object, moves the payment to refunded, and writes every ledger entry the object implies that is not there yet, the charge and the refund, each under its unique key. The late "succeeded" fails the conditional update, finds its ledger entry present, and is marked processed with no effect.',
+        'The handler fetches the current object, moves the payment to refunded, and writes every ledger entry the object implies that is not there yet, the charge and the refund, each under its unique key. The late "succeeded" fails the conditional update, finds its ledger entry present, and is marked processed with no effect and no outbox row.',
     },
     {
       scenario: 'The database primary fails over.',
@@ -845,14 +850,14 @@ export const paymentWebhooks: Design = {
       detection:
         'Fetch error rate and the rate of 429 responses, with the age of the oldest message in the fetch queue as the user-facing signal.',
       recovery:
-        'The event is not at fault, so these failures must not use up the five receives that lead to the dead-letter queue. SQS counts every receive, so the handler keeps the message: it retries the fetch in-process with backoff and extends the visibility timeout with ChangeMessageVisibility, for up to 12 hours from the first receive; past that the message returns to the queue at the cost of one receive. The handler waits like this only on a 429 or while the circuit breaker’s count shows other fetches failing too; an error for one object while the rest succeed fails the receive with the usual backoff, and five of those dead-letter the event. On repeated failures a circuit breaker stops the fetch consumers from receiving new messages, which wait in their queue untouched. When the API returns, the backlog drains at the rate limit. State is late, never wrong.',
+        'The event is not at fault, so these failures must not use up the five receives that lead to the dead-letter queue. SQS counts every receive, so the handler keeps the message: it retries the fetch in-process with backoff and extends the visibility timeout with ChangeMessageVisibility, for up to 12 hours from that receive, a limit that extending does not reset; past that the message returns to the queue at the cost of one receive. The handler waits like this only on a 429 or while the circuit breaker’s count shows other fetches failing too; an error for one object while the rest succeed fails the receive with the usual backoff, and five of those dead-letter the event. On repeated failures a circuit breaker stops the fetch consumers from receiving new messages, which wait in their queue untouched. When the API returns, the backlog drains at the rate limit. State is late, never wrong.',
     },
     {
       scenario: 'A deploy breaks the handler for one event type, and every dispute event fails.',
       impact:
-        'Hundreds of events dead-letter within minutes and each one is marked failed. Other event types keep flowing, but disputes are not recorded.',
+        'Dozens of events dead-letter within minutes and each one is marked failed. Other event types keep flowing, but disputes are not recorded.',
       detection:
-        'The failed-rows alarm, grouped by event type, so a burst reads as one incident instead of hundreds of pages; the processor error rate per type points at the deploy.',
+        'The failed-rows alarm, grouped by event type, so a burst reads as one incident instead of dozens of pages; the processor error rate per type points at the deploy.',
       recovery:
         'Roll back, or switch off that event type with a flag so the processor marks its rows failed without burning attempts. After the fix, one bulk replay sets every failed row of that type back to received and the relay republishes them at its normal pace. Nothing was lost, because the inbox kept every payload.',
     },
@@ -902,13 +907,23 @@ export const paymentWebhooks: Design = {
         math: '500/s × 600 s = 300,000. After the spike, 100/s allowed − 30/s of normal traffic = 70/s spare; 300,000 ÷ 70 ≈ 4,300 s.',
       },
       {
+        label: 'Relay at peak',
+        value: '200 SendMessageBatch calls per second over two tasks',
+        math: '2,000 rows/s ÷ 10 per SQS batch = 200 calls/s. Each task claims 10 batches of 100 rows a second and sends the 10 calls of a batch in parallel.',
+      },
+      {
+        label: 'Primary writes at peak',
+        value: '~3,500 commits and ~7,300 rows written per second',
+        math: '2,000 inbox inserts + 20 relay updates of 100 rows + 1,400 handlers without a fetch + 100 with one ≈ 3,500 commits/s. Rows: 2,000 + 2,000 + 1,400 × 2 + 100 × 5 = 7,300.',
+      },
+      {
         label: 'Daily reconciliation',
         value: '~26K list calls, about 20 minutes',
-        math: '8.6M × 30% ≈ 2.6M objects ÷ 100 per page = 26,000 calls; at 20 calls/s ≈ 1,300 s.',
+        math: '8.6M × 30% ≈ 2.6M objects ÷ 100 per page = 26,000 calls; at 20 calls/s ≈ 1,300 s. A sale day’s spike is about 1.2M more events (2,000/s × 600 s), so about 30K calls and 25 minutes.',
       },
     ],
     implications: [
-      'A peak 20 times the average is why the endpoint only stores and acknowledges: 2,000 single-row inserts per second fit one database primary, while 2,000 full handlers per second with an API call each do not fit anything.',
+      'A peak 20 times the average is why the endpoint only stores and acknowledges: 2,000 single-row inserts per second fit one database primary, and so do the roughly 3,500 commits per second they come to with the relay and the handlers, while 2,000 full handlers per second with an API call each do not fit anything.',
       'The provider rate limit, not our hardware, sets the processing rate. Adding processors past about 40 concurrent handlers (20 fetches in flight on the fetch queue, plus about 20 handlers on the other queue for the events that need none) buys nothing. The cap is on concurrency, not on rate, so each fetch slot also starts at most 5 calls per second, in-process retries included: 20 × 5 is the limit of 100 however fast the provider answers. The fetch queue is therefore sized to hold more than an hour of backlog and lag is an expected state with its own alarm threshold.',
       'Because the backlog is bounded by a limit we do not control, fetches are worth saving: one fetch per payment serves all of its events that are waiting, and events that change no money skip it.',
       'Half a terabyte of payloads in the transactional database is why the inbox is partitioned by day, the day the provider created the event, which every redelivery repeats and the unique key can therefore include: the purge becomes dropping a partition instead of deleting 8.6 million rows.',
@@ -954,7 +969,7 @@ export const paymentWebhooks: Design = {
         part: 'Processor',
         service:
           'Amazon ECS on Fargate, one consumer group per queue, scaling on queue depth, capped at about 40 concurrent handlers in total',
-        why: 'The provider limit sets the useful concurrency, so the cap of about 20 on the fetch consumers keeps extra tasks from only collecting 429s, each fetch slot starts at most 5 calls per second so the group stays within the limit of 100, and their circuit breaker pauses them without touching the other group.',
+        why: 'The provider limit sets the useful concurrency, so the cap of about 20 on the fetch consumers keeps extra tasks from only collecting 429s, each fetch slot starts at most 5 calls per second so the group stays within the limit of 100, and their circuit breaker pauses them without touching the other group. A stopping task finishes the messages it holds before it exits, so a deploy does not leave messages to wait out the 60 s.',
         watch:
           'Custom metrics: provider fetch latency, 429 rate, circuit breaker state, and refused backward transitions.',
       },
@@ -995,7 +1010,7 @@ export const paymentWebhooks: Design = {
     ],
     limits: [
       'An SQS message is at most 1 MiB, so it carries the event id and the payload stays in the inbox.',
-      'The SQS visibility timeout goes up to 12 hours, counted from the first receive; 60 s is set well above a handler of about 200 ms, so a slow fetch does not release a message to a second processor, and a handler waiting on a rate-limited fetch extends it.',
+      'The SQS visibility timeout goes up to 12 hours from the receive, and extending it does not reset that limit; 60 s is set well above a handler of about 200 ms, so a slow fetch does not release a message to a second processor, and a handler waiting on a rate-limited fetch extends it.',
       'SQS raises the receive count on every receive and the redrive policy cannot exclude any, so a retry that should not count toward the dead-letter limit has to happen without a new receive.',
       'SQS keeps a message for at most 14 days, far longer than the worst backlog, and the inbox remains the record anyway.',
       'A standard SQS queue delivers at least once and does not keep order, which the design already assumes.',
@@ -1038,7 +1053,7 @@ export const paymentWebhooks: Design = {
       metric:
         'Custom, from a query on the inbox every minute: oldest row still received or published older than 90 s, or, for money-changing rows while a sale peak drains, older than 90 min; missing data counts as breaching',
       meaning:
-        'The relay stalled, processors are down, or the provider limit is holding the drain; one metric covers all three because it is measured on the inbox. Both thresholds are tighter than the lag SLO of 2 min and 2 h. A peak is draining while the fetch queue holds a backlog and its NumberOfMessagesDeleted, which SQS publishes, shows the consumers working through it; if they stop, the 90 s threshold applies again. A row whose message was lost is republished by running the relay sweep on demand.',
+        'The relay stalled, processors are down, or the provider limit is holding the drain; one metric covers all three because it is measured on the inbox. Both thresholds are tighter than the lag SLO of 2 min and 2 h. A peak is draining while the fetch queue holds a backlog and its NumberOfMessagesDeleted, which SQS publishes, shows the consumers working through it; if they stop, the 90 s threshold applies again. A deploy does not trip it, because a stopping task finishes the messages it holds, and a task killed in the middle of a message delays one row by the 60 s visibility timeout, still under 90 s. A row whose message was lost is republished by running the relay sweep on demand.',
     },
     {
       name: 'Silence',
@@ -1094,7 +1109,7 @@ export const paymentWebhooks: Design = {
       'At 10x (20,000 events per second at peak), even average traffic needs about 300 fetches a second against 100 allowed, so the backlog would never drain. Fetches become the exception: an event that is a legal forward transition is applied from its payload, and only conflicts and refused transitions trigger a fetch.',
       'At 10x, raw payloads move out of the database to object storage and the inbox row keeps a pointer and the status, so the primary carries small rows only.',
       'At 10x, a day is too long to leave a missed event unnoticed. Reconciliation becomes incremental, walking the provider’s event list from a cursor every few minutes, with the daily full comparison kept as the backstop.',
-      'At 100x, one primary cannot take ingestion and the ledger together. The inbox is sharded by account, the ledger becomes its own service behind the outbox, and events for one payment are routed to one queue partition so that conditional updates stop contending.',
+      'At 100x, one primary cannot take ingestion and the ledger together. The inbox and the payments are sharded by payment id, which every event carries, so an event and the payment it changes still commit in one local transaction, and the ledger becomes its own service fed through the outbox, which keeps the unique key per entry.',
     ],
     firstBottleneck:
       'The provider API rate limit on fetching current objects. At the walkthrough’s peak the processor needs about six times the allowed call rate, so lag appears there long before the endpoint, the queue or the database run out. The second is the single database primary, which takes every inbox insert and every money transaction.',
