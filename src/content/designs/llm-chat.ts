@@ -18,7 +18,7 @@ export const llmChat: Design = {
     ],
     nonFunctional: [
       'About 100 turns a second on average and 300 at peak for 1 million daily users, with about 2,700 answers streaming at once at peak.',
-      'First token within 3 seconds of the request for 95% of paid turns and within 10 seconds for free turns, then a steady stream of about 50 tokens a second.',
+      'First token within 3 seconds of the request for 95% of the paid turns that produce one, and within 10 seconds for the same share of free turns, then a steady stream of about 50 tokens a second.',
       'One stored answer per turn: requests, queue messages and workers can repeat, and a conditional write on the turn id lets one worker generate and one final state be written.',
       'Every accepted turn ends as done, stopped, blocked or failed with a reason. A partial answer is never shown as complete: when the model stream breaks, the user stops it or the answer reaches its token cap, the text so far is stored and marked; when the worker dies, the turn fails and its partial text is not stored.',
       'Model capacity is a quota in tokens a minute and is the scarce resource: a free surge must not delay paid turns, and load beyond the quota is refused at the door instead of queued without limit.',
@@ -31,7 +31,7 @@ export const llmChat: Design = {
       'Tools other than document search: code execution, browsing and third-party actions.',
       'Images, audio and file uploads inside a message.',
       'Sharing a conversation between users, and search across past conversations.',
-      'A monthly spend cap per tenant, invoices and payments. The design produces exact usage per user and month; billing reads it.',
+      'A monthly spend cap per tenant, invoices and payments. The design produces usage per user and month, counted once per turn; billing reads it.',
       'Sign-up, sign-in and the identity provider. Requests arrive with a signed token that names the user and the tenant.',
     ],
   },
@@ -78,7 +78,7 @@ export const llmChat: Design = {
       method: 'POST',
       path: '/conversations/{id}/turns',
       description:
-        'Body: turnId (the idempotency key, chosen by the client), parentTurnId, content. Answers with a server-sent event stream: accepted, then numbered pieces of the answer, then done with the final status and usage. The turn id is looked up first: a repeat with the same turnId attaches to the same turn, never starts a second answer and is never refused as busy; the same turnId with different content answers 409. A new turn over the lane’s admission rate or over the tenant’s token limit answers 429 with Retry-After and stores nothing. Regenerating, or trying again after a failed turn, is a new turnId under the same parent.',
+        'Body: turnId (the idempotency key, chosen by the client), parentTurnId, content. Answers with a server-sent event stream: accepted, then numbered pieces of the answer, then done with the final status and usage. The turn id is looked up first: a repeat with the same turnId attaches to the same turn, never starts a second answer and is never refused as busy; the same turnId with different content answers 409. A new turn over the lane’s admission rate or over the tenant’s token limit answers 429 and stores nothing; Retry-After is 1 second for a busy lane, whose door bucket refills within a second, and the seconds left in the minute for a token limit. Regenerating, or trying again after a failed turn, is a new turnId under the same parent.',
     },
     {
       method: 'GET',
@@ -102,12 +102,13 @@ export const llmChat: Design = {
       method: 'GET, PATCH, DELETE',
       path: '/conversations and /conversations/{id}',
       description:
-        'List, rename and delete. Delete removes the turns in batches and the conversation row last, so repeating a delete that broke halfway finishes it.',
+        'List, rename and delete. Delete first marks the conversation row as deleted, then removes the turns in batches and the conversation row last; a marked conversation accepts no new turns, so repeating a delete that broke halfway finishes it.',
     },
     {
       method: 'GET',
       path: '/usage?month=',
-      description: 'Token usage per user for the caller’s tenant and month.',
+      description:
+        'Token usage for the caller’s tenant and month. A caller whose signed token carries the tenant’s admin role gets the rows of every user; anyone else gets only their own.',
     },
   ],
   dataFlow: [
@@ -115,7 +116,7 @@ export const llmChat: Design = {
     'A worker of that tier receives the message and claims the turn with a conditional write that only succeeds while the turn is queued. It builds the prompt from the system prompt, the conversation summary and the recent turns.',
     'The worker calls the model endpoint with a guardrail attached, and writes each piece of the answer to a short-lived buffer that the API relays to the client. If the model asks for a document search, the worker runs it and calls the model again.',
     'A client that lost its connection reconnects to any API task with the last sequence number it saw and continues from the buffer.',
-    'When the model stops, the worker stores the answer, the final status and the token usage in one transaction, conditional on the turn still being its own. Then it corrects the token window by the real count, if that minute is still running.',
+    'When the model stops, the worker stores the answer, the final status and the token usage in one transaction, conditional on the turn still being its own. Then it corrects the token window by the real count of input and output tokens, if that minute is still running.',
     'Each API task admits new turns of a lane at a fixed rate, just under what the lane’s model quota carries, and refuses the rest with 429; when the provider throttles, the worker retries inside its budget and the paid lane falls back to a second model.',
   ],
   highLevel: {
@@ -204,7 +205,7 @@ export const llmChat: Design = {
         narration:
           'The client posts the message with a turn id it generated. The Chat API checks that the conversation belongs to the caller, a read of the conversations table, which is not drawn, looks the turn id up and finds no row, writes the turn row as queued with a conditional write that only succeeds if no row has that id, puts a small message on the queue and opens a server-sent event stream whose first event is accepted. A client that timed out sends the same id again: the API finds the existing row, or its write fails the condition if the two requests raced, and the caller is attached to the turn that exists. If the turn is still queued the API also sends the queue message again, in case the first one was never sent.',
         tradeoff:
-          'A row and then a queue message are two writes, and a crash between them leaves a queued turn that no worker knows about. The repeat from the client is the replay, and a turn that nobody repeats fails as busy at its deadline, 15 seconds after its row was written, so it is never left open. Making the queue the first write would avoid the gap, but then a repeat could not be told from a new turn until a worker picked it up, and the caller could not be attached to an answer already streaming.',
+          'A row and then a queue message are two writes, and a crash between them leaves a queued turn that no worker knows about. The repeat from the client is the replay, and a turn that nobody repeats counts as failed with the reason busy from its deadline, 15 seconds after its row was written, and written as such by its next reader. Making the queue the first write would avoid the gap, but then a repeat could not be told from a new turn until a worker picked it up, and the caller could not be attached to an answer already streaming.',
         nodes: ['client', 'api', 'turns', 'queue'],
         travel: [
           ['client', 'api', 'SSE'],
@@ -292,7 +293,7 @@ export const llmChat: Design = {
         narration:
           'A phone changes network in the middle of an answer. The worker does not notice and keeps generating. The client reconnects to any API task with the last sequence number it received, and that task reads the buffer from the next number on. The buffer keeps a turn for 10 minutes from its first piece. Later than that, or when the buffer has a gap or cannot be reached, the API waits for the turn to be final and sends the stored answer in one event.',
         tradeoff:
-          'Without resume, a dropped connection means asking again and paying for a second answer. Keeping every piece for 10 minutes costs about 2 GB of memory at peak, small next to the model tokens it saves. The fallback to the stored answer means a reconnect never fails for lack of the buffer; it only loses the token-by-token view.',
+          'Without resume, a dropped connection means asking again and paying for a second answer. Keeping every piece for 10 minutes costs about 1.8 GB of memory at peak, small next to the model tokens it saves. The fallback to the stored answer means a reconnect never fails for lack of the buffer; it only loses the token-by-token view.',
         nodes: ['client', 'api', 'buffer'],
         travel: [
           ['client', 'api', 'SSE'],
@@ -333,9 +334,9 @@ export const llmChat: Design = {
       {
         title: 'A document search inside the turn',
         narration:
-          'About one turn in five needs the tenant’s documents. The model stops and asks for the search tool with a query. The worker runs the search against the knowledge base, with the tenant filter taken from the signed request and never from the model’s output, and writes a short status piece to the buffer so the client can show that a search is running. It then calls the model again with the passages, and the answer streams. A turn makes at most three searches, and each has 3 seconds.',
+          'About one turn in five needs the tenant’s documents. The model stops and asks for the search tool with a query. The worker takes a search from its task’s small search bucket, its share of the knowledge base service’s request quota, and runs the search against the tenant’s knowledge base, with the tenant filter taken from the signed request and never from the model’s output, and writes a short status piece to the buffer so the client can show that a search is running. It then calls the model again with the passages, and the answer streams. A turn makes at most three searches, and each has 3 seconds, the wait for the bucket included.',
         tradeoff:
-          'Searching on every turn would be simpler and would add latency and tokens to the four turns in five that do not need it. Letting the model decide costs a second model call when it does search. A search that fails or times out is returned to the model as an error, so it answers without the documents and says so, which is weaker than failing the turn and far better for the user. The guardrail does not scan tool results, so retrieved passages reach the model unchecked.',
+          'Searching on every turn would be simpler and would add latency and tokens to the four turns in five that do not need it. Letting the model decide costs a second model call when it does search. At peak this is 60 searches a second, more than a knowledge base service gives by default, so the quota is part of the design: the search buckets keep the workers inside it and keep free searches from taking the paid share. A search that fails, times out or finds no room in its bucket within its 3 seconds is returned to the model as an error, so it answers without the documents and says so, which is weaker than failing the turn and far better for the user. The guardrail does not scan tool results, so retrieved passages reach the model unchecked.',
         nodes: ['workers', 'kb', 'model'],
         travel: [
           ['workers', 'kb'],
@@ -347,7 +348,10 @@ export const llmChat: Design = {
           requestsPerSecond: '300',
           p95Latency: '1.5 s',
           errorRate: '0.1%',
-          custom: [{ label: 'Turns with a search', value: '20%' }],
+          custom: [
+            { label: 'Turns with a search', value: '20%' },
+            { label: 'Searches a second', value: '60' },
+          ],
         },
         load: { workers: 55, kb: 30, model: 60 },
       },
@@ -426,9 +430,9 @@ export const llmChat: Design = {
       {
         title: 'The provider throttles: retry, then fall back',
         narration:
-          'The provider starts refusing calls to the paid model, although the lane is inside its budget: a 429 when the account’s quota is the cause, a 503 or 529 when the provider is short of capacity, and the worker treats them alike. A model call that is throttled, fails or shows no first token within 5 seconds is tried again on the same model after 0.5 and then 1 second. Every try takes tokens from the task’s bucket again, so retries cannot push the lane above its budget. After three tries a paid turn makes that call once on the fallback model, the smaller one that serves the free lane, and the turn records which model answered. A free turn has no fallback and fails with the reason capacity. The rule covers every model call of a turn that has shown no answer text yet, so the call after a document search is retried the same way. Once answer text has been shown there is no retry: a stream that breaks is stored as failed with the partial text marked incomplete.',
+          'The provider starts refusing calls to the paid model, although the lane is inside its budget: a 429 when the account’s quota is the cause, a 503 or 529 when the provider is short of capacity, and the worker treats them alike. A model call that is throttled, fails or shows no first token within 5 seconds is tried again on the same model after 0.5 and then 1 second. Every try takes tokens from the task’s bucket again, so retries cannot push the lane above its budget. After three tries a paid turn makes that call once on the fallback model, the smaller one that serves the free lane, and the turn records which model answered. The fallback try takes its tokens from the paid task’s bucket too, which bounds what a task sends and does nothing for the free model’s quota: no free task’s bucket sees that call. A free turn has no fallback and fails with the reason capacity. The rule covers every model call of a turn that has shown no answer text yet, so the call after a document search is retried the same way. Once answer text has been shown there is no retry: a stream that breaks is stored as failed with the partial text marked incomplete.',
         tradeoff:
-          'A fallback gives a paid user a weaker answer in place of an error, and it borrows from the free model’s quota without the free lane’s bucket seeing it, so free turns may be throttled meanwhile: paid first, on purpose. Retrying after the first token would mean erasing text the user has already read and paying for the whole answer twice, so the user decides with the regenerate button.',
+          'A fallback gives a paid user a weaker answer in place of an error, and it spends the free model’s quota without the free lane’s buckets seeing it. At the free peak that quota has 3.6 million tokens a minute to spare, about 10 fallback turns a second at a cold-cache 6,000 tokens each, 11% of the paid peak. Here 13% of the 90 paid turns a second fall back, 11.7 a second and 4.2 million tokens a minute, which puts the free model at 54.6 million, 101% of its quota. Beyond the quota the provider throttles the free model, and it does not know paid from free: a free call has three tries and nearly always gets through at 1% over, and a fallback call has one try and can fail as capacity. So the fallback covers a partial or short throttle of the paid model, not its loss at peak. Retrying after the first token would mean erasing text the user has already read and paying for the whole answer twice, so the user decides with the regenerate button.',
         nodes: ['workers', 'model', 'fallback'],
         travel: [
           ['workers', 'model'],
@@ -444,6 +448,8 @@ export const llmChat: Design = {
           custom: [
             { label: 'Paid calls throttled', value: '50%', alert: true },
             { label: 'Paid on fallback', value: '13%' },
+            { label: 'Free model quota', value: '101%', alert: true },
+            { label: 'Free calls throttled', value: '~1%' },
           ],
         },
         load: { workers: 70, model: 100, fallback: 45 },
@@ -477,7 +483,7 @@ export const llmChat: Design = {
         {
           from: 'api',
           to: 'convs',
-          label: 'GetItem (user, c1)',
+          label: 'GetItem (user, c1), consistent',
           note: 'The key is the caller’s user id and the conversation id, so a row that exists is a conversation the caller owns. No row answers 404.',
         },
         {
@@ -553,7 +559,7 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'tables',
           label: 'Query conversation c1 by time, consistent',
-          note: 'The conversation row gives the summary and where it ends; the index by creation time gives the turns after it. The worker follows parent links from t8 back, so an answer that was regenerated away is left out. A turn on that chain that ended as blocked, or that failed or was stopped with no answer text from the model, is left out with its message, so the history holds only messages that passed the input check.',
+          note: 'The conversation row gives the summary and where it ends; the index by creation time gives the turns after it. If that row is marked as deleted or gone, the turn was accepted while its conversation was being deleted: the worker deletes the turn row and calls no model. The worker follows parent links from t8 back, so an answer that was regenerated away is left out. A turn on that chain that ended as blocked, or that failed or was stopped with no answer text from the model, is left out with its message, so the history holds only messages that passed the input check.',
         },
         {
           from: 'worker',
@@ -572,7 +578,7 @@ export const llmChat: Design = {
           from: 'api',
           to: 'buffer',
           label: 'XREAD BLOCK from the last seq',
-          note: 'The task that holds Ana’s connection forwards each piece as an event whose id is the sequence number, and sends a comment line every 15 seconds so the connection is never idle. When the buffer is silent for 5 seconds it reads the turn row: a final turn is sent from the row, and a turn past its deadline is written as failed and reported.',
+          note: 'The task that holds Ana’s connection forwards each piece as an event whose id is the sequence number, over a connection of its own to the buffer, because each blocking read holds one, and sends a comment line every 15 seconds so the connection is never idle. When the buffer is silent for 5 seconds it reads the turn row: a final turn is sent from the row, and a turn past its deadline is written as failed and reported.',
         },
         {
           from: 'worker',
@@ -591,7 +597,7 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'tables',
           label: 'TransactWriteItems: turn done IF status=generating; usage ADD tokens',
-          note: 'The answer and the bill in one step, with a request token so a repeat after a lost reply changes nothing. Then the worker appends the end marker to the buffer and corrects the tenant’s token window, each on a best-effort basis. The correction goes to the row of the minute the turn was charged in, and is skipped when that minute is over, because that row is no longer checked.',
+          note: 'The answer and the bill in one step, with a request token so a repeat after a lost reply changes nothing. Then the worker appends the end marker to the buffer, corrects the tenant’s token window and sets last turn at on the conversation row, each on a best-effort basis. The correction goes to the row of the minute the turn was charged in, and is skipped when that minute is over, because that row is no longer checked.',
         },
       ],
     },
@@ -696,7 +702,7 @@ export const llmChat: Design = {
       title: 'A tenant hits its token limit',
       kind: 'sync',
       summary:
-        'Two users of a free tenant with 40,000 tokens a minute each paste a long document in the same minute. The window refuses the charge and nothing is stored or queued.',
+        'Two users of a free tenant whose limit is 40,000 tokens a minute each paste a long document in the same minute. The window refuses the charge and nothing is stored or queued.',
       runsOn: 'Chat API on ECS Fargate → Amazon DynamoDB',
       participants: [
         { id: 'client', label: 'Client', service: 'Browser or app' },
@@ -770,7 +776,7 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'fallback',
           label: 'ConverseStream, same prompt, one try',
-          note: 'After three failed tries, and only in the paid lane. The smaller model answers; its prompt cache is cold for this conversation, so this turn pays a cache write.',
+          note: 'After three failed tries, and only in the paid lane. The smaller model answers; its prompt cache is cold for this conversation, so this turn pays a cache write and counts about 6,000 tokens against the free model’s quota. The try takes its tokens from the paid task’s bucket; no free task’s bucket sees it, and the free model has room for about 10 such turns a second at the free peak.',
         },
         {
           from: 'worker',
@@ -826,13 +832,13 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'kb',
           label: 'Retrieve query, 5 results, filter tenant=acme, 3 s timeout',
-          note: 'The filter comes from the signed request that created the turn. The model chooses the words of the query and nothing else. A timeout or an error is not retried.',
+          note: 'The worker first takes a search from its task’s search bucket, waiting inside the same 3 seconds. The knowledge base and the filter come from the signed request that created the turn and the tenant’s settings. The model chooses the words of the query and nothing else. A timeout or an error, a 429 from the Retrieve quota included, is not retried.',
         },
         {
           from: 'worker',
           to: 'model',
           label: 'ConverseStream + toolResult {passages} or status error',
-          note: 'A failed search goes back as an error result, and the model answers without documents and says so. At most three searches per turn; a fourth request ends the turn with what the model has, stored as done with the incomplete flag set, as at the token cap. This call has shown no answer text yet, so a throttle or an error here gets the same three tries and, for a paid turn, the fallback.',
+          note: 'A failed search goes back as an error result, and the model answers without documents and says so. At most three searches per turn; a fourth request ends the turn with what the model has, stored as done with the incomplete flag set, as at the token cap. If the model wrote no text before that request, the client shows a notice that the answer could not be completed, and the turn is left out of later prompts like any turn without answer text. This call has shown no answer text yet, so a throttle or an error here gets the same three tries and, for a paid turn, the fallback.',
         },
         {
           from: 'model',
@@ -879,7 +885,7 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'model',
           label: 'Converse: old summary + oldest turns, at most 500 tokens out',
-          note: 'After the answer is stored, on the lane’s own model. The reservation comes from the task’s bucket, and the call is made only if the bucket then still has room for one more turn; otherwise it is skipped, so a summary uses what turns leave and never makes one wait. The oldest turns go in until about 6,000 tokens of recent turns are left out of it; a turn that prompts leave out, blocked or with no answer text, does not go into the summary either. One try with a 10-second timeout; the tokens are ours and are counted as internal, not billed to the tenant.',
+          note: 'After the answer is stored, on the lane’s own model. The reservation comes from the task’s bucket, and the call is made only if the bucket then still has room for one more turn; otherwise it is skipped, so a summary uses what turns leave and never makes one wait. The oldest turns go in until about 6,000 tokens of recent turns are left out of it; a turn that prompts leave out, blocked or with no answer text, does not go into the summary either. One try with a 10-second timeout, and a task that has been told to stop skips it, so its 120 seconds go to turns; the tokens are ours and are counted as internal, not billed to the tenant.',
           style: 'async',
         },
         {
@@ -961,7 +967,7 @@ export const llmChat: Design = {
         {
           name: 'Server-sent events fed from a per-turn buffer',
           pros: 'Plain HTTP, event ids and Last-Event-ID built into the protocol, and any API task can serve a reconnect because the stream lives in the buffer.',
-          cons: 'An in-memory store to run, one direction only, so stop is a separate request, and a comment line every 15 seconds to stay under the load balancer’s 60-second idle timeout.',
+          cons: 'An in-memory store to run, one direction only, so stop is a separate request, a client that reads the stream with fetch, because the browser’s EventSource cannot send a POST, and a comment line every 15 seconds to stay under the load balancer’s 60-second idle timeout.',
         },
       ],
       choice:
@@ -1053,7 +1059,7 @@ export const llmChat: Design = {
         },
       ],
       choice:
-        'One counter row per tenant and minute in the table the turns already depend on, charged with an estimate by a conditional update and corrected after the turn, while that minute is still running, by the difference to the real count. No extra store sits in the accept path, and a lost correction or a double charge from a racing repeat disappears when the minute’s row expires. The accepted costs: a fixed minute allows up to two limits around a boundary, the limit is per tenant and not per user, and one tenant’s row takes at most the write rate of one partition.',
+        'One counter row per tenant and minute in the table the turns already depend on, charged with an estimate by a conditional update and corrected after the turn, while that minute is still running, by the difference to the real count: the provider’s input and output tokens added one for one, the measure the estimate uses, and not weighted as the model quota weights them. No extra store sits in the accept path, and a lost correction or a double charge from a racing repeat disappears when the minute’s row expires. The accepted costs: a fixed minute allows up to two limits around a boundary, the limit is per tenant and not per user, and one tenant’s row takes at most the write rate of one partition.',
     },
     {
       question: 'How do we share a scarce model quota between tiers?',
@@ -1093,11 +1099,11 @@ export const llmChat: Design = {
         {
           name: 'Bounded retries inside the token budget, then one fallback, then fail',
           pros: 'Absorbs short throttling, gives paid users an answer from a second model, and says "capacity" within seconds otherwise.',
-          cons: 'A fallback answer is weaker and writes a cold prompt cache, and it borrows quota the free lane was counting on.',
+          cons: 'A fallback answer is weaker and writes a cold prompt cache, and it spends free-model quota that no free task’s bucket sees: about 10 fallback turns a second fit at the free peak.',
         },
       ],
       choice:
-        'Before any answer text is shown, each model call of a turn, the call after a document search included, gets up to three tries on the lane’s model, 0.5 and 1 second apart, each taking its tokens from the task’s bucket again; then one try on the fallback model for paid turns; then the turn is failed with the reason capacity. After answer text was shown: no retry, and a broken stream is stored as failed with the text so far marked incomplete. While calls fail, tasks hold their slots longer and receive less, so turns wait in the queue. The door does not see that, and the deadline is the bound: a turn not claimed within 15 seconds fails as busy, and clearing its stale message costs a worker one conditional write and no model call. The model is called through an inference profile that spreads requests over several Regions, which adds capacity without any routing of our own.',
+        'Before any answer text is shown, each model call of a turn, the call after a document search included, gets up to three tries on the lane’s model, 0.5 and 1 second apart, each taking its tokens from the task’s bucket again; then one try on the fallback model for paid turns, taken from the paid task’s bucket as well; then the turn is failed with the reason capacity. The fallback spends the free model’s quota, which at the free peak has room for about 10 such turns a second, so it covers a partial or short throttle of the paid model and not its loss at peak: beyond that room the provider throttles free calls and fallback calls alike. After answer text was shown: no retry, and a broken stream is stored as failed with the text so far marked incomplete. While calls fail, tasks hold their slots longer and receive less, so turns wait in the queue. The door does not see that, and the deadline is the bound: a turn not claimed within 15 seconds fails as busy, and clearing its stale message costs a worker one conditional write and no model call. The model is called through an inference profile that spreads requests over several Regions, which adds capacity without any routing of our own.',
     },
     {
       question: 'How do we keep the cost of a turn down with prompt caching?',
@@ -1136,12 +1142,12 @@ export const llmChat: Design = {
         },
         {
           name: 'A managed guardrail attached to the model call',
-          pros: 'Input and output are checked in the same call, per tenant configuration, with no path that skips it.',
+          pros: 'Input and output are checked in the same call, with a configuration chosen per tenant, and with no path that skips it.',
           cons: 'Scanning each chunk before release delays the stream, and its availability is now part of the model call’s.',
         },
       ],
       choice:
-        'A guardrail attached to every model call, in the mode that scans each chunk before releasing it, with every policy set to block. Only the new user message is marked for the input check, so the history, which passed the check when it was new, is not paid for again: a turn that ended as blocked, or that failed or was stopped with no answer text from the model, is left out of later prompts and of summaries, so the history holds only messages that passed. An intervention ends the call with its own stop reason and the configured notice, and the turn is stored as blocked with the notice as its answer; the done event makes the client replace any chunks it had already shown. Masking personal data is left out on purpose: a masked answer ends with the same stop reason as a blocked one, and telling them apart needs the guardrail trace, which carries the original values. So block is the only action and the trace stays off. There is no degraded mode without the guardrail: if it fails, the call fails and takes the retry path. Its known gap is stated: tool results are not scanned, so retrieved passages are as trustworthy as the tenant’s own documents.',
+        'A guardrail attached to every model call, in the mode that scans each chunk before releasing it, with every policy set to block. Only the new user message is marked for the input check, so the history, which passed the check when it was new, is not paid for again: a turn that ended as blocked, or that failed, was stopped or was cut at the search limit with no answer text from the model, is left out of later prompts and of summaries, so the history holds only messages that passed. The summary call carries the guardrail as well, and a summary that is blocked or fails is skipped and tried again after a later turn. An intervention ends the call with its own stop reason and the configured notice, and the turn is stored as blocked with the notice as its answer; the done event makes the client replace any chunks it had already shown. Masking personal data is left out on purpose: a masked answer ends with the same stop reason as a blocked one, and telling them apart needs the guardrail trace, which carries the original values. So block is the only action and the trace stays off. There is no degraded mode without the guardrail: if it fails, the call fails and takes the retry path. Its known gap is stated: tool results are not scanned, so retrieved passages are as trustworthy as the tenant’s own documents.',
     },
     {
       question: 'How do we meter usage so that billing is accurate?',
@@ -1198,7 +1204,7 @@ export const llmChat: Design = {
       {
         property: 'Tier isolation',
         promise:
-          'Paid and free turns share no queue, no worker pool, no model and no quota, so free traffic of any size cannot take queue position, worker slots or model tokens from paid turns. The exceptions are stated: a paid turn that falls back uses the free lane’s model, both lanes call the same guardrail service, whose quotas are per account, and both lanes draw on the account’s one tokens-per-day quota, which spans all models, so a free surge can spend daily tokens that paid turns need.',
+          'Paid and free turns share no queue, no worker pool, no model and no quota, so free traffic of any size cannot take queue position, worker slots or model tokens from paid turns. The exceptions are stated: a paid turn that falls back uses the free lane’s model, both lanes call the same guardrail service, whose quotas are per account, both lanes search through the account’s one Retrieve quota, split per worker task so that free searches cannot take the paid share, and both lanes draw on the account’s one tokens-per-day quota, which spans all models, so a free surge can spend daily tokens that paid turns need. Both lanes also share the Chat API tasks, the tables and the buffer, where a request refused at the door has still cost three reads, and only WAF’s rate limit by address stands before those.',
       },
       {
         property: 'Tenant limit',
@@ -1223,14 +1229,16 @@ export const llmChat: Design = {
       'A stop that is instant. The worker sees the flag within 5 seconds, and the tokens produced until then are billed; if the model finishes before the worker sees the flag, the turn is stored as done with its full answer, although the client stopped showing it.',
       'Exact billing for stopped turns, or any billing for failed ones. The provider’s charge for a failed or interrupted call is absorbed and tracked as drift.',
       'A hard token limit per tenant. The check uses an estimate, the settlement can be lost, and a fixed minute allows a burst across its boundary.',
-      'A monthly spend cap. Usage per user and month is exact, and nothing in the request path compares a tenant’s total with a budget.',
+      'A monthly spend cap. Usage per user and month is counted at most once per turn, and nothing in the request path compares a tenant’s total with a budget.',
       'That retrieved passages were screened. The guardrail checks the user’s message and the model’s answer, not tool results.',
+      'Documents in every answer that asked for them. A search that fails, times out or finds no room in its task’s search bucket within 3 seconds is answered without documents, and the answer says so.',
+      'A fallback at the free peak. The fallback model is the free lane’s, whose quota then has room for about 10 paid turns a second; beyond that, fallback calls and free calls are throttled alike.',
       'Fairness between tenants inside a lane. Tenants of one tier share its queue in arrival order, each bounded only by its own token limit.',
       'A prompt cache hit. The estimates assume half of the input is read from the cache; a cold cache costs more quota and money, never correctness.',
       'A short wait when a lane drains more slowly than planned. The door admits turns at a fixed rate and does not look at the queue, so with a worker task out, a slow provider, a cold cache or, for a minute or two after a jump from a low rate, reservations not yet settled, accepted turns can wait longer, up to 15 seconds, and then fail as busy.',
       'Full admission with a zone or a task missing. Each API task carries a twelfth of the door and each worker task a share of its lane’s budget, and nothing hands a missing share to the others. With one zone gone the door admits 96 paid and 144 free turns a second until the tasks are replaced: at peak, paid requests are refused often enough to pass their alarm, and about three in ten free requests are refused.',
       'That no part of a blocked answer was seen. Each chunk is scanned before it is released, and chunks released before a later one is blocked were on the screen until the done event replaced them with the notice.',
-      'A clean delete during an accept. A turn accepted in the instant its conversation is deleted can be written after the delete has passed it: it is generated and billed, and no list shows it.',
+      'A clean delete during an accept. A turn accepted in the instant its conversation is deleted can be written after the delete has passed it: the worker that claims it finds the conversation marked as deleted or gone and deletes the turn without calling the model. Only a turn that no worker claims stays behind, as a row no list shows.',
     ],
   },
   failures: [
@@ -1245,18 +1253,18 @@ export const llmChat: Design = {
     },
     {
       scenario:
-        'The API task crashes after writing the turn row and before sending the queue message.',
+        'The API task crashes after writing the turn row and before sending the queue message, or the send fails.',
       impact:
-        'A queued turn exists that no worker will receive. The client never saw the accepted event.',
+        'A queued turn exists that no worker will receive. The client never saw the accepted event: a crash drops the connection, and a failed send answers 503.',
       detection:
-        'By the client, as a request that did not answer. Turns that end as busy without a refusal at the door are counted, and more than a handful means this or a worker pool that is too small.',
+        'By the client, as a request that did not answer or answered 503; failed sends also raise the accept error ratio on the load balancer. Turns that end as busy without a refusal at the door are counted, and more than a handful means this or a worker pool that is too small.',
       recovery:
         'The client repeats the request with the same turn id. The API finds the row before it applies the door or the token window, so the repeat cannot be refused as busy or over the limit. The row is queued, so the API sends the message, and the turn proceeds if it is still inside its 15 seconds; otherwise it fails as busy and the user sends again. Without a repeat, the row is written as failed by its next reader. The window charge expires with its minute.',
     },
     {
       scenario: 'The provider throttles the paid model for ten minutes.',
       impact:
-        'Paid first tokens arrive later, by 1.5 seconds for turns that needed all three tries, and those turns are answered by the fallback model. If the fallback is throttled too, turns fail with the reason capacity within seconds.',
+        'Paid first tokens arrive later, by 1.5 seconds for turns that needed all three tries, and those turns are answered by the fallback model. If the fallback is throttled too, turns fail with the reason capacity within seconds. At the free peak the fallback has room for about 10 paid turns a second; with the paid model refused outright, 90 turns a second would need 32.4 million tokens a minute against 3.6 million to spare, so most fallback calls are throttled as well, paid turns fail as capacity and free turns start failing with them.',
       detection:
         'Model throttling when the cause is the account’s quota (429): the provider’s own count of throttled invocations for the model, against its count of accepted ones. Model errors when the provider is short of capacity (503 or 529), which are server-side errors and not throttles. The paid first-token alarm follows if the delay is large.',
       recovery:
@@ -1309,12 +1317,13 @@ export const llmChat: Design = {
         'Nothing to repair: the door refuses for as long as the surge lasts and stops by itself. More free workers would not help, because the model quota and not the pool limits the lane. Raising the free quota is a decision about cost.',
     },
     {
-      scenario: 'The knowledge base is slow or failing.',
+      scenario: 'The knowledge base is slow, failing or throttling.',
       impact:
-        'Turns that ask for a search wait 3 seconds for it and then go on without documents: the model is told the search failed and answers from what it knows, saying so. Turns that do not search are unaffected.',
-      detection: 'Search errors and timeouts counted by the workers, as a share of searches.',
+        'Turns that ask for a search wait 3 seconds for it and then go on without documents: the model is told the search failed and answers from what it knows, saying so. A knowledge base that answers 429 because its Retrieve quota is used up has the same effect at once, without the wait. Turns that do not search are unaffected.',
+      detection:
+        'The Searches failing alarm: search errors, timeouts and searches refused by a task’s bucket, counted by the workers, as a share of searches.',
       recovery:
-        'None needed per turn. A search is tried once, and a turn makes at most three, so a broken knowledge base adds at most 9 seconds to a turn and never fails it.',
+        'None needed per turn. A search is tried once, and a turn makes at most three, so a broken knowledge base adds at most 9 seconds to a turn and never fails it. A lasting 429 is a Retrieve quota that is too small for one knowledge base or for the account, raised with the provider.',
     },
   ],
   capacity: {
@@ -1323,7 +1332,7 @@ export const llmChat: Design = {
       'An average turn sends 4,000 input tokens (system prompt and tool definitions, summary, recent turns, the new message) and gets 400 output tokens. Half of the input, 2,000 tokens, is read from the prompt cache.',
       'The first token takes about 1 second and output arrives at about 50 tokens a second. An answer is capped at 2,048 tokens and 90 seconds.',
       'The provider counts a turn against the tokens-per-minute quota as input not read from the cache plus output times a model-specific rate; the estimates use a rate of 5, and a model with a rate of 10 would make the same turn cost 6,000 and carry a third fewer turns. The quotas, 36 million tokens a minute for the paid model and 54 million for the free one, are agreed with the provider ahead of time and are far above what a new account gets. The agreement has to cover the account’s tokens-per-day quota as well, which both models draw on: 8.64M turns a day × 4,000 = about 34.6 billion tokens a day, counted as the per-minute quota counts them and before summaries.',
-      'One turn in five makes one document search, which adds a second model call; its tokens are inside the averages.',
+      'One turn in five makes one document search, which adds a second model call; its tokens are inside the averages. Searches spread over tenants as turns do, so the largest tenant makes a fifth of them.',
       'A summary call sends about 6,400 input tokens and gets up to 500, which is 6,400 + 500 × 5 = 8,900 against the quota. One turn in 50 is assumed to trigger one: 178 tokens per turn on average, about 4% on top of the 4,000. Summaries are left out of the lane figures because they only take what turns leave in a task’s bucket.',
       'A worker task holds up to 100 answers at once, since it mostly waits on the network. Pieces go to the buffer every 100 milliseconds. A Chat API task relays up to about 500 open streams.',
       'A turn row with its message and answer is about 4 KB. The largest tenant sends 20% of the peak.',
@@ -1384,6 +1393,16 @@ export const llmChat: Design = {
         value: '~120 writes a second',
         math: 'The largest tenant: 20% × 300 = 60 turns/s, each one charge and one settlement = 120/s, against 1,000 write units a second for one partition.',
       },
+      {
+        label: 'Document searches',
+        value: '~60 a second at peak, 72 at the door’s rate',
+        math: '300/s × 20% = 60: 18 paid and 42 free. (144 + 216) × 20% = 72: 28.8 and 43.2. The account’s quota for managed knowledge bases is 100 Retrieve requests a second, split as 15 paid tasks × 2.4 = 36 and 24 free tasks × 2.5 = 60, 96 in all; a task at peak uses 18 ÷ 15 = 1.2 or 42 ÷ 24 = 1.75 of its share. One knowledge base takes 600 a minute, 10 a second: the largest tenant makes 20% × 60 = 12 a second, 720 a minute, and 864 at the door’s rate, so its knowledge base has that quota raised to 1,200.',
+      },
+      {
+        label: 'Fallback headroom',
+        value: '~10 paid turns a second at the free peak',
+        math: '54M − 50.4M = 3.6M tokens a minute ÷ 60 ÷ 6,000 for a cold cache = 10 turns/s, 11% of the paid peak of 90. Summaries on the free model take up to 2.24M of that when the buckets have room, which leaves 1.36M = 3.8 turns/s. The whole paid peak on the fallback would need 90 × 6,000 × 60 = 32.4M. There is more room only while the free lane is below its peak: at its average of 70 turns a second it uses 16.8M and leaves 37.2M, 103 fallback turns a second.',
+      },
     ],
     implications: [
       'The model quota is the capacity of the system. Workers, tables and the buffer are sized from it, and adding any of them does not add a single turn.',
@@ -1391,6 +1410,8 @@ export const llmChat: Design = {
       'The prompt cache is worth a third of the quota: 4,000 against 6,000 tokens per turn. A change that breaks the stable prefix, such as a timestamp in the system prompt, would cost that third at once.',
       'Setting the maximum output to 2,048 keeps the provider’s up-front reservation near what a turn really uses. A large maximum would reserve quota that is never used and throttle the lane early. The reservation is not a ceiling: output counts five times, so an answer longer than about 410 tokens costs more than the 2,048 reserved for it, up to 10,240, and the task’s bucket is settled to that real count after the call.',
       'With 2,700 answers in flight, per-answer costs matter: one heartbeat every 5 seconds is 540 writes a second, a sixth of all write units, and pieces every 100 milliseconds are 27,000 buffer writes a second.',
+      'Document search has a quota of its own, in requests and not in tokens: 60 searches a second at peak against 100 for the account and 10 for one knowledge base, so it is shared out per worker task like the model quota and raised for the largest tenant.',
+      'The fallback is sized for a partial throttle: at the free peak the free model has room for about 10 paid turns a second, a ninth of the paid peak.',
       'Usage is written per user because a tenant-wide counter would be touched by 60 transactions a second for the largest tenant, and concurrent transactions on one item cancel each other.',
     ],
   },
@@ -1403,7 +1424,7 @@ export const llmChat: Design = {
         part: 'Client connection and Chat API',
         service:
           'An Application Load Balancer that serves only this API, with AWS WAF attached, in front of an Amazon ECS service on AWS Fargate with a fixed 12 tasks',
-        why: 'The load balancer keeps a connection as long as data flows within its idle timeout, 60 seconds by default, which the comment line every 15 seconds satisfies. Any task can accept a turn or resume a stream; the only state a task holds is the door, a local bucket of turns per lane. That is why the pool is fixed at 12 and the service’s maximum percent is 100: a deploy stops a task before it starts the replacement, so the door can shrink for a moment and never grows. The minimum healthy percent is 90, which for 12 tasks is 11, so a deploy replaces one task at a time: the door is then 11 × 12 = 132 paid and 11 × 18 = 198 free turns a second, still 1.47 times the paid peak of 90, and at the free peak of 210 about 6% of free requests are refused while it lasts. On a stop signal a task stops taking requests and its open streams reconnect elsewhere.',
+        why: 'The load balancer keeps a connection as long as data flows within its idle timeout, 60 seconds by default, which the comment line every 15 seconds satisfies. Any task can accept a turn or resume a stream; the only state a task holds is the door, a local bucket of turns per lane. That is why the pool is fixed at 12 and the service’s maximum percent is 100: a deploy stops a task before it starts the replacement, so the door can shrink for a moment and never grows. The minimum healthy percent is 90, which for 12 tasks is 11, so a deploy replaces one task at a time: the door is then 11 × 12 = 132 paid and 11 × 18 = 198 free turns a second, still 1.47 times the paid peak of 90, and at the free peak of 210 at least 6% of free requests are refused while it lasts, (210 − 198) ÷ 210, and more when arrivals bunch. On a stop signal a task stops taking requests and its open streams reconnect elsewhere.',
         watch:
           'ALB TargetResponseTime, RequestCount, HTTPCode_Target_5XX_Count, HTTPCode_ELB_5XX_Count and ActiveConnectionCount; ECS CPUUtilization and MemoryUtilization. Custom: turns accepted, turns refused and turns written as failed by an API task, each by lane and reason.',
       },
@@ -1419,7 +1440,7 @@ export const llmChat: Design = {
         part: 'Workers',
         service:
           'Two Amazon ECS services on AWS Fargate with a 120 s stop timeout, both of fixed size: 15 tasks in the paid pool and 24 in the free pool',
-        why: 'A pool per lane keeps the tiers apart. Each task carries its own token bucket, the lane’s quota divided by the pool’s size, so there is no shared limiter and the pool does not scale: fewer tasks would carry less than the lane’s budget. Both services deploy with a maximum percent of 100 and a minimum healthy percent that takes one task out at a time: 90 for the 15 paid tasks, which keeps 14, and 95 for the 24 free ones, which keeps 23. The maximum also counts a task that is stopping, so a replacement cannot start until the old task has fully stopped, which can take up to the 120-second stop timeout. While one task is out, in a deploy or after a crash, from the moment it stops receiving until its replacement runs, the lane carries 14 of 15 or 23 of 24 of its budget: 140 paid turns a second against a door of 144, and 215.6 free against 216. The door is then slightly above the lane, so a deploy during a surge shows as queue age and not as refusals. The SDK’s own retries are turned off for model calls, because the worker counts and pays for each try itself. On a stop signal a task stops receiving and finishes the answers it holds.',
+        why: 'A pool per lane keeps the tiers apart. Each task carries its own token bucket, the lane’s quota divided by the pool’s size, so there is no shared limiter and the pool does not scale: fewer tasks would carry less than the lane’s budget. Both services deploy with a maximum percent of 100 and a minimum healthy percent that takes one task out at a time: 90 for the 15 paid tasks, which keeps 14, and 95 for the 24 free ones, which keeps 23. The maximum also counts a task that is stopping, so a replacement cannot start until the old task has fully stopped, which can take up to the 120-second stop timeout. While one task is out, in a deploy or after a crash, from the moment it stops receiving until its replacement runs, the lane carries 14 of 15 or 23 of 24 of its budget: 140 paid turns a second against a door of 144, and 215.6 free against 216. The door is then slightly above the lane, so a deploy during a surge shows as queue age and not as refusals. The SDK’s own retries are turned off for model calls, because the worker counts and pays for each try itself. On a stop signal a task stops receiving and finishes the answers it holds. Replacing one task takes its stop, up to 120 seconds and usually far less since an average answer lasts 9, plus about a minute for the new one to start, so a deploy of the paid pool takes from about 20 minutes up to 45 and one of the free pool from about 30 up to 72, with the lane one task short throughout.',
         watch:
           'ECS CPUUtilization and MemoryUtilization. Custom, per lane: time to first token, wait in queue, turns by final status and reason, tries per turn, turns answered by the fallback, buffer writes skipped, tokens billed and internal tokens.',
       },
@@ -1427,7 +1448,7 @@ export const llmChat: Design = {
         part: 'Token buffer',
         service:
           'Amazon ElastiCache for Valkey, cluster mode with three shards, each a primary and a replica in different Availability Zones',
-        why: 'A stream per turn with blocking reads is what a relay needs: append on one side, wait for the next piece on the other, and read again from any sequence number. Keys expire on their own after 10 minutes. Losing pieces in a failover is acceptable because the answer is stored from the worker’s memory.',
+        why: 'A stream per turn with blocking reads is what a relay needs: append on one side, wait for the next piece on the other, and read again from any sequence number. Keys expire on their own after 10 minutes. Losing pieces in a failover is acceptable because the answer is stored from the worker’s memory. Each relayed stream is a blocking read on a connection of its own, since a read over several keys cannot span slots in cluster mode: about 2,700 at peak, 225 per API task and about 900 per shard, beside a few per worker task, so CurrConnections near 1,000 on a primary is the expected level.',
         watch:
           'Per node: EngineCPUUtilization (CPUUtilization on nodes with 2 vCPUs or fewer), DatabaseMemoryUsagePercentage, Evictions, CurrConnections, ReplicationLag on replicas, StreamBasedCmds and SuccessfulWriteRequestLatency.',
       },
@@ -1443,7 +1464,7 @@ export const llmChat: Design = {
         part: 'Limits table and usage',
         service:
           'Amazon DynamoDB, on-demand. Limits: partition key tenant, one row for its settings and one per minute with a time to live. Usage: partition key tenant and month, sort key user and model',
-        why: 'The token window is a conditional counter in the store the accept path already needs, so limiting adds no dependency. Usage rows are written only inside the final transaction of a turn, which is what makes them exact.',
+        why: 'The token window is a conditional counter in the store the accept path already needs, so limiting adds no dependency. Usage rows are written only inside the final transaction of a turn, which is what ties each usage entry to one stored turn.',
         watch:
           'ThrottledRequests on both tables, per Operation (UpdateItem, TransactWriteItems), and the count of 429 answers for token limits by tenant.',
       },
@@ -1459,16 +1480,17 @@ export const llmChat: Design = {
         part: 'Guardrail',
         service:
           'Amazon Bedrock Guardrails, attached to each ConverseStream call in synchronous mode with the trace disabled',
-        why: 'Checks the marked user message and the streamed answer inside the model call, with a version per tenant whose policies all block. No separate call from our side and no answer that bypasses it. With block as the only action, the stop reason alone says that a turn was blocked, so the trace, which can carry the matched text, is never requested.',
+        why: 'Checks the marked user message and the streamed answer inside the model call, with one of a small set of guardrail versions, named in the tenant’s settings, whose policies all block. No separate call from our side and no answer that bypasses it. With block as the only action, the stop reason alone says that a turn was blocked, so the trace, which can carry the matched text, is never requested.',
         watch:
           'Custom: turns ended as blocked, by tenant. In the namespace AWS/Bedrock/Guardrails: InvocationsIntervened by GuardrailContentSource (input or output), InvocationThrottles and InvocationServerErrors. The documentation describes these for the ApplyGuardrail operation, so the custom count is the one this design relies on.',
       },
       {
         part: 'Knowledge base',
         service:
-          'Amazon Bedrock Knowledge Bases, queried with Retrieve and a metadata filter on the tenant',
-        why: 'Returns passages with their source and a score for a text query. The filter is set by the worker from the turn’s tenant, so one tenant’s documents cannot be retrieved for another.',
-        watch: 'Custom: searches, search errors and timeouts, and search latency.',
+          'Amazon Bedrock managed knowledge bases, queried with Retrieve: one for each large tenant and shared ones for groups of small tenants, always with a metadata filter on the tenant',
+        why: 'Returns passages with their source and a score for a text query. The knowledge base is named in the tenant’s settings and the filter is set by the worker from the turn’s tenant, so one tenant’s documents cannot be retrieved for another. The managed kind is chosen for its quotas: 100 Retrieve requests a second for the account, above the 72 the door can produce, and 600 a minute for one knowledge base, both adjustable. The largest tenant’s knowledge base has its quota raised to 1,200 a minute for its 720 at peak, and small tenants are grouped by tier so that a shared one stays under 600 and never serves both lanes. Each worker task holds a small bucket of searches, its lane’s share of the account’s quota: 2.4 a second for each of the 15 paid tasks and 2.5 for each of the 24 free ones, 96 in all, so paid searches keep their share when free traffic surges. A search waits for its bucket inside its 3 seconds and is otherwise returned to the model as an error, like a timeout.',
+        watch:
+          'Custom, per lane: searches, search errors by kind (429 apart), timeouts, searches refused by the task’s bucket, and search latency.',
       },
       {
         part: 'Security',
@@ -1484,8 +1506,10 @@ export const llmChat: Design = {
       'EstimatedTPMQuotaUsage is documented as an approximation that does not reflect the reservation of input plus maximum output that drives throttling, so the lanes are planned from our own bucket arithmetic and not from that metric.',
       'A prompt cache entry lives for a time that restarts on every hit, 5 minutes on many models, and needs a minimum prefix length that depends on the model, between 512 and 4,096 tokens. Checkpoints are processed in the order tools, system, messages, and a change in an earlier part invalidates the later ones. A hit is never guaranteed.',
       'With cross-Region inference a request can land in a Region that has no cache entry for it, which the documentation notes as more cache writes at times of high demand. Routing adds no charge. Inference profiles do not support Provisioned Throughput.',
-      'With a guardrail on a streamed call, the synchronous mode holds chunks until they are scanned and the asynchronous mode releases them first. Once any message content is marked for the guardrail, only marked content is evaluated. Tool results, tool definitions and the arguments of a tool call are not evaluated. An intervention sets the stop reason guardrail_intervened.',
-      'A sensitive information filter set to mask returns a usable answer with the same stop reason as a block. Only the guardrail trace tells the two apart, and the trace also returns the values before masking. Guardrail checks have quotas of their own per account and Region, stated for the ApplyGuardrail operation in text units a second; the documentation does not say how they apply to a guardrail attached to a model call, so this design plans on no number: a guardrail that throttles fails the model call, which takes the retry path.',
+      'With a guardrail on a streamed call, the synchronous mode holds chunks until they are scanned and the asynchronous mode releases them first. Once any message content is marked for the guardrail, only marked content is evaluated by the content, topic and sensitive information policies; the documentation notes that a word filter can still read unmarked text. Tool results, tool definitions and the arguments of a tool call are not evaluated. An intervention sets the stop reason guardrail_intervened.',
+      'A sensitive information filter set to mask returns a usable answer with the same stop reason as a block. Only the guardrail trace tells the two apart, and the trace also returns the values before masking. Guardrail checks have quotas of their own per account and Region, stated for the ApplyGuardrail operation in text units a second; the documentation does not say how they apply to a guardrail attached to a model call, so this design plans on no exact number. The order of magnitude, if they apply the same way: a text unit is up to 1,000 characters, and a turn with a 500-character message and a 1,600-character answer is about 3, so 300 turns a second are about 900 text units a second for each policy, against defaults between 25 and 1,000 depending on the policy and the Region, all adjustable. It is a quota to raise before launch. A guardrail that throttles fails the model call, which takes the retry path.',
+      'A standard Bedrock knowledge base takes 20 Retrieve requests a second per Region, a quota that cannot be raised. Managed knowledge bases take 100 a second per account and 600 a minute per knowledge base, with bursts of 25 a second, both adjustable, and an account holds at most 10,000 of them per Region, which cannot be raised. A Retrieve call over a quota answers 429 ThrottlingException. At 60 searches a second at peak, the search path needs the managed kind, with the per-knowledge-base quota raised for the largest tenant, or a vector store of our own.',
+      'An account has at most 100 guardrails per Region and a guardrail at most 20 versions, and neither quota can be raised, so tenants choose among a small set of configurations and do not get one each.',
       'An Application Load Balancer closes a connection that carries no data for its idle timeout, 60 seconds by default and at most 4,000. HTTP/2 PING frames do not reset it, so the stream sends real bytes.',
       'TargetResponseTime runs until the target starts to send response headers, so for a stream it measures the accept and not the answer. HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates itself, HTTPCode_ELB_5XX_Count is reported only when nonzero, and RequestCount counts only requests for which a target was chosen.',
       'The other managed front doors have their own limits for streams: an API Gateway REST API can stream a response for up to 15 minutes with an idle timeout of 5 minutes on Regional endpoints and 30 seconds on edge-optimized ones, and an HTTP API cannot stream and has a maximum integration timeout of 30 seconds.',
@@ -1554,7 +1578,7 @@ export const llmChat: Design = {
       metric:
         'p95 of time to first token published by the paid workers above 2 s over one 5-minute period; missing data is breaching',
       meaning:
-        'Paid users are waiting, a second before the 3-second target. Look at the provider’s TimeToFirstToken and throttles first, then at the queue wait. Missing data means no paid worker has produced a first token for at least 5 minutes; earlier good points stay in the alarm’s evaluation range, so the queue-age alarm is the fast signal for dead workers. At 90 paid turns a second that silence is an outage of the pool and pages as one.',
+        'Paid users are waiting, a second before the 3-second target. Look at the provider’s TimeToFirstToken and throttles first, then at the queue wait. Missing data means no paid worker has produced a first token for at least 5 minutes; earlier good points stay in the alarm’s evaluation range, so the queue-age alarm is the fast signal for dead workers. Even at the average of 30 paid turns a second that silence is an outage of the pool and pages as one.',
     },
     {
       name: 'Paid queue waiting',
@@ -1598,6 +1622,13 @@ export const llmChat: Design = {
         'The provider is failing calls with server-side errors. Before any answer text was shown these are retried; after it they are turns stored as failed and incomplete. The documentation defines the metric only as server-side errors, so it is this design’s reading, not a documented fact, that a 503 or 529 from a provider short of capacity is counted here and not in Model throttling. A break in the middle of a stream is a modelStreamErrorException with status 424, which may not be counted as a server-side error, so the signal for those breaks is the workers’ own count of turns failed with the reason model error, which does not depend on how the provider classifies the error.',
     },
     {
+      name: 'Searches failing',
+      metric:
+        'Per lane: (search errors + timeouts + searches refused by a task’s bucket) / searches, counted by the workers, above 5% over 5 minutes; missing data is not breaching',
+      meaning:
+        'Answers are going out without the tenant’s documents: the knowledge base is slow or failing, or a Retrieve quota is used up, which shows as 429 errors when it is the provider’s and as bucket refusals when it is a task’s share. No turn fails. Compare searches a second with the account’s quota and the largest tenants’ with their knowledge base’s.',
+    },
+    {
       name: 'Buffer degraded',
       metric:
         'Streams the API served from the stored answer / streams served, above 1% over 5 minutes; missing data is not breaching',
@@ -1615,10 +1646,11 @@ export const llmChat: Design = {
   evolution: {
     mvp: 'One queue, one worker pool and one model for everyone, no document search and no summary: the history is cut to the last turns that fit. Each API task admits turns at a fixed rate and refuses the rest with 429. What is there from the first version is the part that cannot be added later without repairing data: the client’s turn id as the row key, the conditional claim, the worker as the only writer of the answer, usage in the same transaction, and the buffer with sequence numbers, because a client written against a direct socket cannot resume.',
     atScale: [
-      'At 10x (3,000 turns a second), the model quotas come first: 720 million tokens a minute is a capacity contract and not a quota request, so the paid lane moves to reserved capacity and the free lane’s share is whatever is left.',
+      'At 10x (3,000 turns a second), the model quotas come first: 720 million tokens a minute of use at peak, 900 million of quota at today’s headroom, is a capacity contract and not a quota request, so the paid lane moves to reserved capacity and the free lane’s share is whatever is left.',
       'At 10x, table writes reach 65,000 units a second, above the default table quota of 40,000, so the quota is raised and the heartbeat, a sixth of the writes, moves into the buffer with the table deadline as the slower backstop.',
       'At 10x, the buffer takes 270,000 appends a second: more shards, and pieces every 200 milliseconds for free turns.',
-      'At 10x, the largest tenant writes its window row 1,200 times a second, past one partition, so large tenants get several window rows and each request charges one chosen by hash against a share of the limit.',
+      'At 10x, document searches reach 600 a second at peak against an account quota of 100, and the largest tenant’s 120 a second against 20 for its knowledge base today: the Retrieve quotas are raised with the provider, or search moves to a vector store of our own.',
+      'At 10x, the largest tenant writes its window row 1,200 times a second, past one partition, so large tenants get several window rows and each request charges one chosen by hash against a share of the limit. That tenant’s usage rows share one partition key and take 600 transactional writes a second, 1,200 write units under one partition key value, so rather than count on the table splitting them, the key gains a suffix from a hash of the user and the tenant’s bill becomes one query per suffix.',
       'At 100x, one Region is too large to fail at once. Each Region runs the whole design for the tenants whose home it is, because the one-answer rule is exact only inside one table, and a conversation never moves between Regions mid-turn.',
     ],
     firstBottleneck:
