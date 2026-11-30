@@ -31,7 +31,7 @@ export const llmChat: Design = {
       'Tools other than document search: code execution, browsing and third-party actions.',
       'Images, audio and file uploads inside a message.',
       'Sharing a conversation between users, and search across past conversations.',
-      'A monthly spend cap per tenant, invoices and payments. The design produces exact usage per user and month; billing reads it.',
+      'A monthly spend cap per tenant, invoices and payments. The design produces usage per user and month, counted once per turn; billing reads it.',
       'Sign-up, sign-in and the identity provider. Requests arrive with a signed token that names the user and the tenant.',
     ],
   },
@@ -204,7 +204,7 @@ export const llmChat: Design = {
         narration:
           'The client posts the message with a turn id it generated. The Chat API checks that the conversation belongs to the caller, a read of the conversations table, which is not drawn, looks the turn id up and finds no row, writes the turn row as queued with a conditional write that only succeeds if no row has that id, puts a small message on the queue and opens a server-sent event stream whose first event is accepted. A client that timed out sends the same id again: the API finds the existing row, or its write fails the condition if the two requests raced, and the caller is attached to the turn that exists. If the turn is still queued the API also sends the queue message again, in case the first one was never sent.',
         tradeoff:
-          'A row and then a queue message are two writes, and a crash between them leaves a queued turn that no worker knows about. The repeat from the client is the replay, and a turn that nobody repeats fails as busy at its deadline, 15 seconds after its row was written, so it is never left open. Making the queue the first write would avoid the gap, but then a repeat could not be told from a new turn until a worker picked it up, and the caller could not be attached to an answer already streaming.',
+          'A row and then a queue message are two writes, and a crash between them leaves a queued turn that no worker knows about. The repeat from the client is the replay, and a turn that nobody repeats is treated as failed as busy from its deadline, 15 seconds after its row was written, and written as such by its next reader. Making the queue the first write would avoid the gap, but then a repeat could not be told from a new turn until a worker picked it up, and the caller could not be attached to an answer already streaming.',
         nodes: ['client', 'api', 'turns', 'queue'],
         travel: [
           ['client', 'api', 'SSE'],
@@ -477,7 +477,7 @@ export const llmChat: Design = {
         {
           from: 'api',
           to: 'convs',
-          label: 'GetItem (user, c1)',
+          label: 'GetItem (user, c1), consistent',
           note: 'The key is the caller’s user id and the conversation id, so a row that exists is a conversation the caller owns. No row answers 404.',
         },
         {
@@ -696,7 +696,7 @@ export const llmChat: Design = {
       title: 'A tenant hits its token limit',
       kind: 'sync',
       summary:
-        'Two users of a free tenant with 40,000 tokens a minute each paste a long document in the same minute. The window refuses the charge and nothing is stored or queued.',
+        'Two users of a free tenant whose limit is 40,000 tokens a minute each paste a long document in the same minute. The window refuses the charge and nothing is stored or queued.',
       runsOn: 'Chat API on ECS Fargate → Amazon DynamoDB',
       participants: [
         { id: 'client', label: 'Client', service: 'Browser or app' },
@@ -879,7 +879,7 @@ export const llmChat: Design = {
           from: 'worker',
           to: 'model',
           label: 'Converse: old summary + oldest turns, at most 500 tokens out',
-          note: 'After the answer is stored, on the lane’s own model. The reservation comes from the task’s bucket, and the call is made only if the bucket then still has room for one more turn; otherwise it is skipped, so a summary uses what turns leave and never makes one wait. The oldest turns go in until about 6,000 tokens of recent turns are left out of it; a turn that prompts leave out, blocked or with no answer text, does not go into the summary either. One try with a 10-second timeout; the tokens are ours and are counted as internal, not billed to the tenant.',
+          note: 'After the answer is stored, on the lane’s own model. The reservation comes from the task’s bucket, and the call is made only if the bucket then still has room for one more turn; otherwise it is skipped, so a summary uses what turns leave and never makes one wait. The oldest turns go in until about 6,000 tokens of recent turns are left out of it; a turn that prompts leave out, blocked or with no answer text, does not go into the summary either. One try with a 10-second timeout, and a task that has been told to stop skips it, so its 120 seconds go to turns; the tokens are ours and are counted as internal, not billed to the tenant.',
           style: 'async',
         },
         {
@@ -961,7 +961,7 @@ export const llmChat: Design = {
         {
           name: 'Server-sent events fed from a per-turn buffer',
           pros: 'Plain HTTP, event ids and Last-Event-ID built into the protocol, and any API task can serve a reconnect because the stream lives in the buffer.',
-          cons: 'An in-memory store to run, one direction only, so stop is a separate request, and a comment line every 15 seconds to stay under the load balancer’s 60-second idle timeout.',
+          cons: 'An in-memory store to run, one direction only, so stop is a separate request, a client that reads the stream with fetch, because the browser’s EventSource cannot send a POST, and a comment line every 15 seconds to stay under the load balancer’s 60-second idle timeout.',
         },
       ],
       choice:
@@ -1136,7 +1136,7 @@ export const llmChat: Design = {
         },
         {
           name: 'A managed guardrail attached to the model call',
-          pros: 'Input and output are checked in the same call, per tenant configuration, with no path that skips it.',
+          pros: 'Input and output are checked in the same call, with a configuration chosen per tenant, and with no path that skips it.',
           cons: 'Scanning each chunk before release delays the stream, and its availability is now part of the model call’s.',
         },
       ],
@@ -1198,7 +1198,7 @@ export const llmChat: Design = {
       {
         property: 'Tier isolation',
         promise:
-          'Paid and free turns share no queue, no worker pool, no model and no quota, so free traffic of any size cannot take queue position, worker slots or model tokens from paid turns. The exceptions are stated: a paid turn that falls back uses the free lane’s model, both lanes call the same guardrail service, whose quotas are per account, and both lanes draw on the account’s one tokens-per-day quota, which spans all models, so a free surge can spend daily tokens that paid turns need.',
+          'Paid and free turns share no queue, no worker pool, no model and no quota, so free traffic of any size cannot take queue position, worker slots or model tokens from paid turns. The exceptions are stated: a paid turn that falls back uses the free lane’s model, both lanes call the same guardrail service, whose quotas are per account, and both lanes draw on the account’s one tokens-per-day quota, which spans all models, so a free surge can spend daily tokens that paid turns need. Both lanes also share the Chat API tasks, the tables and the buffer, where a request refused at the door has still cost three reads, and only WAF’s rate limit by address stands before those.',
       },
       {
         property: 'Tenant limit',
@@ -1223,7 +1223,7 @@ export const llmChat: Design = {
       'A stop that is instant. The worker sees the flag within 5 seconds, and the tokens produced until then are billed; if the model finishes before the worker sees the flag, the turn is stored as done with its full answer, although the client stopped showing it.',
       'Exact billing for stopped turns, or any billing for failed ones. The provider’s charge for a failed or interrupted call is absorbed and tracked as drift.',
       'A hard token limit per tenant. The check uses an estimate, the settlement can be lost, and a fixed minute allows a burst across its boundary.',
-      'A monthly spend cap. Usage per user and month is exact, and nothing in the request path compares a tenant’s total with a budget.',
+      'A monthly spend cap. Usage per user and month is counted at most once per turn, and nothing in the request path compares a tenant’s total with a budget.',
       'That retrieved passages were screened. The guardrail checks the user’s message and the model’s answer, not tool results.',
       'Fairness between tenants inside a lane. Tenants of one tier share its queue in arrival order, each bounded only by its own token limit.',
       'A prompt cache hit. The estimates assume half of the input is read from the cache; a cold cache costs more quota and money, never correctness.',
@@ -1245,11 +1245,11 @@ export const llmChat: Design = {
     },
     {
       scenario:
-        'The API task crashes after writing the turn row and before sending the queue message.',
+        'The API task crashes after writing the turn row and before sending the queue message, or the send fails.',
       impact:
-        'A queued turn exists that no worker will receive. The client never saw the accepted event.',
+        'A queued turn exists that no worker will receive. The client never saw the accepted event: a crash drops the connection, and a failed send answers 503.',
       detection:
-        'By the client, as a request that did not answer. Turns that end as busy without a refusal at the door are counted, and more than a handful means this or a worker pool that is too small.',
+        'By the client, as a request that did not answer or answered 503; failed sends also raise the accept error ratio on the load balancer. Turns that end as busy without a refusal at the door are counted, and more than a handful means this or a worker pool that is too small.',
       recovery:
         'The client repeats the request with the same turn id. The API finds the row before it applies the door or the token window, so the repeat cannot be refused as busy or over the limit. The row is queued, so the API sends the message, and the turn proceeds if it is still inside its 15 seconds; otherwise it fails as busy and the user sends again. Without a repeat, the row is written as failed by its next reader. The window charge expires with its minute.',
     },
@@ -1443,7 +1443,7 @@ export const llmChat: Design = {
         part: 'Limits table and usage',
         service:
           'Amazon DynamoDB, on-demand. Limits: partition key tenant, one row for its settings and one per minute with a time to live. Usage: partition key tenant and month, sort key user and model',
-        why: 'The token window is a conditional counter in the store the accept path already needs, so limiting adds no dependency. Usage rows are written only inside the final transaction of a turn, which is what makes them exact.',
+        why: 'The token window is a conditional counter in the store the accept path already needs, so limiting adds no dependency. Usage rows are written only inside the final transaction of a turn, which is what ties each usage entry to one stored turn.',
         watch:
           'ThrottledRequests on both tables, per Operation (UpdateItem, TransactWriteItems), and the count of 429 answers for token limits by tenant.',
       },
@@ -1459,7 +1459,7 @@ export const llmChat: Design = {
         part: 'Guardrail',
         service:
           'Amazon Bedrock Guardrails, attached to each ConverseStream call in synchronous mode with the trace disabled',
-        why: 'Checks the marked user message and the streamed answer inside the model call, with a version per tenant whose policies all block. No separate call from our side and no answer that bypasses it. With block as the only action, the stop reason alone says that a turn was blocked, so the trace, which can carry the matched text, is never requested.',
+        why: 'Checks the marked user message and the streamed answer inside the model call, with one of a small set of guardrail versions, named in the tenant’s settings, whose policies all block. No separate call from our side and no answer that bypasses it. With block as the only action, the stop reason alone says that a turn was blocked, so the trace, which can carry the matched text, is never requested.',
         watch:
           'Custom: turns ended as blocked, by tenant. In the namespace AWS/Bedrock/Guardrails: InvocationsIntervened by GuardrailContentSource (input or output), InvocationThrottles and InvocationServerErrors. The documentation describes these for the ApplyGuardrail operation, so the custom count is the one this design relies on.',
       },
@@ -1486,6 +1486,7 @@ export const llmChat: Design = {
       'With cross-Region inference a request can land in a Region that has no cache entry for it, which the documentation notes as more cache writes at times of high demand. Routing adds no charge. Inference profiles do not support Provisioned Throughput.',
       'With a guardrail on a streamed call, the synchronous mode holds chunks until they are scanned and the asynchronous mode releases them first. Once any message content is marked for the guardrail, only marked content is evaluated. Tool results, tool definitions and the arguments of a tool call are not evaluated. An intervention sets the stop reason guardrail_intervened.',
       'A sensitive information filter set to mask returns a usable answer with the same stop reason as a block. Only the guardrail trace tells the two apart, and the trace also returns the values before masking. Guardrail checks have quotas of their own per account and Region, stated for the ApplyGuardrail operation in text units a second; the documentation does not say how they apply to a guardrail attached to a model call, so this design plans on no number: a guardrail that throttles fails the model call, which takes the retry path.',
+      'An account has at most 100 guardrails per Region and a guardrail at most 20 versions, and neither quota can be raised, so tenants choose among a small set of configurations and do not get one each.',
       'An Application Load Balancer closes a connection that carries no data for its idle timeout, 60 seconds by default and at most 4,000. HTTP/2 PING frames do not reset it, so the stream sends real bytes.',
       'TargetResponseTime runs until the target starts to send response headers, so for a stream it measures the accept and not the answer. HTTPCode_Target_5XX_Count leaves out the 5xx the load balancer generates itself, HTTPCode_ELB_5XX_Count is reported only when nonzero, and RequestCount counts only requests for which a target was chosen.',
       'The other managed front doors have their own limits for streams: an API Gateway REST API can stream a response for up to 15 minutes with an idle timeout of 5 minutes on Regional endpoints and 30 seconds on edge-optimized ones, and an HTTP API cannot stream and has a maximum integration timeout of 30 seconds.',
@@ -1615,10 +1616,10 @@ export const llmChat: Design = {
   evolution: {
     mvp: 'One queue, one worker pool and one model for everyone, no document search and no summary: the history is cut to the last turns that fit. Each API task admits turns at a fixed rate and refuses the rest with 429. What is there from the first version is the part that cannot be added later without repairing data: the client’s turn id as the row key, the conditional claim, the worker as the only writer of the answer, usage in the same transaction, and the buffer with sequence numbers, because a client written against a direct socket cannot resume.',
     atScale: [
-      'At 10x (3,000 turns a second), the model quotas come first: 720 million tokens a minute is a capacity contract and not a quota request, so the paid lane moves to reserved capacity and the free lane’s share is whatever is left.',
+      'At 10x (3,000 turns a second), the model quotas come first: 720 million tokens a minute of use at peak, 900 million of quota at today’s headroom, is a capacity contract and not a quota request, so the paid lane moves to reserved capacity and the free lane’s share is whatever is left.',
       'At 10x, table writes reach 65,000 units a second, above the default table quota of 40,000, so the quota is raised and the heartbeat, a sixth of the writes, moves into the buffer with the table deadline as the slower backstop.',
       'At 10x, the buffer takes 270,000 appends a second: more shards, and pieces every 200 milliseconds for free turns.',
-      'At 10x, the largest tenant writes its window row 1,200 times a second, past one partition, so large tenants get several window rows and each request charges one chosen by hash against a share of the limit.',
+      'At 10x, the largest tenant writes its window row 1,200 times a second, past one partition, so large tenants get several window rows and each request charges one chosen by hash against a share of the limit. That tenant’s usage rows share one partition key and take 600 transactional writes a second, 1,200 write units under one partition key value, so rather than count on the table splitting them, the key gains a suffix from a hash of the user and the tenant’s bill becomes one query per suffix.',
       'At 100x, one Region is too large to fail at once. Each Region runs the whole design for the tenants whose home it is, because the one-answer rule is exact only inside one table, and a conversation never moves between Regions mid-turn.',
     ],
     firstBottleneck:
